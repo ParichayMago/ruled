@@ -1,1 +1,64 @@
 Ruled: a spreadsheet that lives in plain text files.
+
+A sheet is an ordinary comma-separated (`.csv`) file, so it diffs cleanly in
+git and opens in any text editor or spreadsheet program. `ruled` works out
+the formulas and prints the result as a lined-up grid.
+
+```
+$ ruled examples/allotment.csv
+   │ A             │ B                 │ C         │ D      │ E        │ F
+───┼───────────────┼───────────────────┼───────────┼────────┼──────────┼─────────
+ 1 │ Date          │ Item              │ Category  │ Income │ Spending │ Balance
+ 2 │ 2026-01-10    │ Membership fees   │ Subs      │ 240    │          │  240
+ 3 │ 2026-02-03    │ Seed potatoes     │ Supplies  │        │    38.5  │  201.5
+ ...
+```
+
+## Building
+
+```
+cargo build --release
+```
+
+The program is `target/release/ruled`, a single file with no other parts;
+copy it wherever you like.
+
+## Writing a sheet
+
+Each line is a row and commas separate the cells. Row 1 is the first line,
+columns are lettered A, B, C…, so the cell in column D of line 2 is `D2`.
+
+- **Numbers**: `240`, `38.50`, `-12`, `1e3`.
+- **Words**: anything else, such as `Seed potatoes` or `2026-01-10`. Put double
+  quotes around words that contain a comma: `"Compost, 2 tonnes"`.
+- **Formulas** start with `=`: `=D2+E2`, `=F2+D3-E3`, `=SUM(D2:D7)`.
+  Commas inside a formula's brackets don't need quotes: `=ROUND(E9/6, 2)`.
+
+Formulas can use `+ - * / ^`, brackets, cell references, ranges such as
+`D2:D7`, and these functions:
+
+| Function | Gives |
+|---|---|
+| `SUM(...)` | the total |
+| `AVERAGE(...)` | the mean |
+| `MIN(...)`, `MAX(...)` | the smallest or largest |
+| `COUNT(...)` | how many numbers there are |
+| `ROUND(x, places)` | `x` rounded half away from zero (`places` defaults to 0) |
+| `ABS(x)` | `x` without its sign |
+
+`SUM`, `AVERAGE`, `MIN`, `MAX` and `COUNT` skip words and blank cells in a
+range, so a range can include a heading. Elsewhere, a blank cell counts as 0.
+
+When a formula can't be worked out its cell shows an error code, and a line
+under the grid says why:
+
+| Code | Meaning |
+|---|---|
+| `#ERROR!` | the formula can't be read |
+| `#NAME?` | there is no function with that name |
+| `#VALUE!` | words used as a number, or a range outside a function |
+| `#DIV/0!` | division by zero |
+| `#NUM!` | the result is too large |
+| `#CYCLE!` | the formula depends on its own value, such as a total inside its own range |
+
+Cells that use an errored cell show the same code.

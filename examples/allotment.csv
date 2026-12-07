@@ -1,0 +1,10 @@
+Date,Item,Category,Income,Spending,Balance
+2026-01-10,Membership fees,Subs,240,,=D2-E2
+2026-02-03,Seed potatoes,Supplies,,38.50,=F2+D3-E3
+2026-03-15,Water bill,Utilities,,62.18,=F3+D4-E4
+2026-04-20,Plant sale,Events,115.75,,=F4+D5-E5
+2026-05-02,"Compost, 2 tonnes",Supplies,,90,=F5+D6-E6
+2026-06-14,Shed padlocks,Repairs,,12.99,=F6+D7-E7
+
+Totals,,,=SUM(D2:D7),=SUM(E2:E7),=D9-E9
+Average spend,,,,=ROUND(AVERAGE(E2:E7),2)

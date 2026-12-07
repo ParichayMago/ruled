@@ -1,0 +1,358 @@
+//! Cell references and the formula language: numbers, cell references,
+//! ranges, `+ - * / ^`, brackets and function calls such as `SUM(D2:D9)`.
+
+use std::fmt;
+
+/// A cell position, counted from zero. `A1` is column 0, row 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CellRef {
+    pub col: usize,
+    pub row: usize,
+}
+
+impl CellRef {
+    /// Parses a reference like `D2`, `ab10` or `$D$2` (the `$` signs are
+    /// accepted for compatibility and make no difference).
+    pub fn parse(s: &str) -> Option<CellRef> {
+        let s = s.strip_prefix('$').unwrap_or(s);
+        let letters = s.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+        if letters == 0 || letters > 3 {
+            return None;
+        }
+        let (col_part, rest) = s.split_at(letters);
+        let row_part = rest.strip_prefix('$').unwrap_or(rest);
+        if row_part.is_empty() || !row_part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let row: usize = row_part.parse().ok()?;
+        if row == 0 {
+            return None;
+        }
+        let col = col_part.chars().fold(0, |n, c| {
+            n * 26 + (c.to_ascii_uppercase() as usize - 'A' as usize + 1)
+        });
+        Some(CellRef {
+            col: col - 1,
+            row: row - 1,
+        })
+    }
+}
+
+impl fmt::Display for CellRef {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}{}", column_name(self.col), self.row + 1)
+    }
+}
+
+/// The letters for a column: 0 is `A`, 25 is `Z`, 26 is `AA`.
+pub fn column_name(col: usize) -> String {
+    let mut n = col + 1;
+    let mut letters = Vec::new();
+    while n > 0 {
+        let rem = (n - 1) % 26;
+        letters.push(b'A' + rem as u8);
+        n = (n - 1) / 26;
+    }
+    letters.reverse();
+    String::from_utf8(letters).unwrap()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Op {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Number(f64),
+    Ref(CellRef),
+    Range(CellRef, CellRef),
+    Neg(Box<Expr>),
+    Binary(Op, Box<Expr>, Box<Expr>),
+    Call(String, Vec<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    Number(f64),
+    Word(String),
+    LParen,
+    RParen,
+    Comma,
+    Colon,
+    Op(char),
+}
+
+fn tokenize(src: &str) -> Result<Vec<Token>, String> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c.is_ascii_digit() || c == '.' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                i += 1;
+            }
+            if i < chars.len() && matches!(chars[i], 'e' | 'E') {
+                let mut j = i + 1;
+                if j < chars.len() && matches!(chars[j], '+' | '-') {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j].is_ascii_digit() {
+                    i = j;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            let text: String = chars[start..i].iter().collect();
+            let n = text
+                .parse()
+                .map_err(|_| format!("'{text}' is not a number"))?;
+            tokens.push(Token::Number(n));
+        } else if c.is_ascii_alphabetic() || c == '$' || c == '_' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '$' | '_'))
+            {
+                i += 1;
+            }
+            tokens.push(Token::Word(chars[start..i].iter().collect()));
+        } else {
+            tokens.push(match c {
+                '(' => Token::LParen,
+                ')' => Token::RParen,
+                // LibreOffice writes `;` between function arguments.
+                ',' | ';' => Token::Comma,
+                ':' => Token::Colon,
+                '+' | '-' | '*' | '/' | '^' => Token::Op(c),
+                _ => return Err(format!("unexpected '{c}'")),
+            });
+            i += 1;
+        }
+    }
+    Ok(tokens)
+}
+
+/// Parses formula text without its leading `=`.
+pub fn parse(src: &str) -> Result<Expr, String> {
+    let mut parser = Parser {
+        tokens: tokenize(src)?,
+        pos: 0,
+    };
+    if parser.tokens.is_empty() {
+        return Err("empty formula".into());
+    }
+    let expr = parser.sum()?;
+    match parser.peek() {
+        None => Ok(expr),
+        Some(Token::RParen) => Err("unmatched ')'".into()),
+        Some(t) => Err(format!("unexpected {}", describe(t))),
+    }
+}
+
+fn describe(t: &Token) -> String {
+    match t {
+        Token::Number(n) => format!("number {n}"),
+        Token::Word(w) => format!("'{w}'"),
+        Token::LParen => "'('".into(),
+        Token::RParen => "')'".into(),
+        Token::Comma => "','".into(),
+        Token::Colon => "':'".into(),
+        Token::Op(c) => format!("'{c}'"),
+    }
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<Token> {
+        let t = self.tokens.get(self.pos).cloned();
+        self.pos += 1;
+        t
+    }
+
+    fn eat_op(&mut self, ops: &[char]) -> Option<char> {
+        match self.peek() {
+            Some(Token::Op(c)) if ops.contains(c) => {
+                let c = *c;
+                self.pos += 1;
+                Some(c)
+            }
+            _ => None,
+        }
+    }
+
+    fn sum(&mut self) -> Result<Expr, String> {
+        let mut left = self.product()?;
+        while let Some(c) = self.eat_op(&['+', '-']) {
+            let op = if c == '+' { Op::Add } else { Op::Sub };
+            left = Expr::Binary(op, Box::new(left), Box::new(self.product()?));
+        }
+        Ok(left)
+    }
+
+    fn product(&mut self) -> Result<Expr, String> {
+        let mut left = self.power()?;
+        while let Some(c) = self.eat_op(&['*', '/']) {
+            let op = if c == '*' { Op::Mul } else { Op::Div };
+            left = Expr::Binary(op, Box::new(left), Box::new(self.power()?));
+        }
+        Ok(left)
+    }
+
+    // Like other spreadsheets, a leading minus binds tighter than `^`, so
+    // `-2^2` is 4.
+    fn power(&mut self) -> Result<Expr, String> {
+        let base = self.unary()?;
+        if self.eat_op(&['^']).is_some() {
+            return Ok(Expr::Binary(
+                Op::Pow,
+                Box::new(base),
+                Box::new(self.power()?),
+            ));
+        }
+        Ok(base)
+    }
+
+    fn unary(&mut self) -> Result<Expr, String> {
+        match self.eat_op(&['-', '+']) {
+            Some('-') => Ok(Expr::Neg(Box::new(self.unary()?))),
+            Some(_) => self.unary(),
+            None => self.primary(),
+        }
+    }
+
+    fn primary(&mut self) -> Result<Expr, String> {
+        match self.next() {
+            Some(Token::Number(n)) => Ok(Expr::Number(n)),
+            Some(Token::LParen) => {
+                let inner = self.sum()?;
+                match self.next() {
+                    Some(Token::RParen) => Ok(inner),
+                    _ => Err("missing ')'".into()),
+                }
+            }
+            Some(Token::Word(word)) => {
+                if self.peek() == Some(&Token::LParen) {
+                    self.pos += 1;
+                    return Ok(Expr::Call(word.to_ascii_uppercase(), self.arguments()?));
+                }
+                let start = CellRef::parse(&word)
+                    .ok_or_else(|| format!("'{word}' is not a cell reference"))?;
+                if self.peek() != Some(&Token::Colon) {
+                    return Ok(Expr::Ref(start));
+                }
+                self.pos += 1;
+                match self.next() {
+                    Some(Token::Word(w)) => match CellRef::parse(&w) {
+                        Some(end) => Ok(Expr::Range(start, end)),
+                        None => Err(format!("'{w}' is not a cell reference")),
+                    },
+                    _ => Err(format!("range {word}: needs a cell after ':'")),
+                }
+            }
+            Some(t) => Err(format!("unexpected {}", describe(&t))),
+            None => Err("formula ends too soon".into()),
+        }
+    }
+
+    fn arguments(&mut self) -> Result<Vec<Expr>, String> {
+        let mut args = Vec::new();
+        if self.peek() == Some(&Token::RParen) {
+            self.pos += 1;
+            return Ok(args);
+        }
+        loop {
+            args.push(self.sum()?);
+            match self.next() {
+                Some(Token::Comma) => {}
+                Some(Token::RParen) => return Ok(args),
+                _ => return Err("missing ')' after function arguments".into()),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(s: &str) -> CellRef {
+        CellRef::parse(s).unwrap()
+    }
+
+    #[test]
+    fn cell_refs() {
+        assert_eq!(r("A1"), CellRef { col: 0, row: 0 });
+        assert_eq!(r("d2"), CellRef { col: 3, row: 1 });
+        assert_eq!(r("$AA$10"), CellRef { col: 26, row: 9 });
+        assert_eq!(r("AB3").to_string(), "AB3");
+        for bad in ["A0", "A", "1", "A1B", "SUM"] {
+            assert_eq!(CellRef::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn column_names() {
+        assert_eq!(column_name(0), "A");
+        assert_eq!(column_name(25), "Z");
+        assert_eq!(column_name(26), "AA");
+        assert_eq!(column_name(701), "ZZ");
+        assert_eq!(column_name(702), "AAA");
+    }
+
+    #[test]
+    fn precedence() {
+        let e = parse("D2+E2*2").unwrap();
+        assert_eq!(
+            e,
+            Expr::Binary(
+                Op::Add,
+                Box::new(Expr::Ref(r("D2"))),
+                Box::new(Expr::Binary(
+                    Op::Mul,
+                    Box::new(Expr::Ref(r("E2"))),
+                    Box::new(Expr::Number(2.0))
+                )),
+            )
+        );
+    }
+
+    #[test]
+    fn functions_and_ranges() {
+        assert_eq!(
+            parse("sum(A1:A3; 4)").unwrap(),
+            Expr::Call(
+                "SUM".into(),
+                vec![Expr::Range(r("A1"), r("A3")), Expr::Number(4.0)]
+            )
+        );
+        assert_eq!(parse("PI()").unwrap(), Expr::Call("PI".into(), vec![]));
+    }
+
+    #[test]
+    fn errors() {
+        assert!(parse("").is_err());
+        assert!(parse("1+").is_err());
+        assert!(parse("(1+2").is_err());
+        assert!(parse("1+2)").is_err());
+        assert!(parse("total+1").is_err());
+        assert!(parse("1 # 2").is_err());
+        assert!(parse("SUM(A1:)").is_err());
+    }
+}

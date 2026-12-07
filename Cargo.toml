@@ -1,0 +1,10 @@
+[package]
+name = "ruled"
+version = "0.1.0"
+edition = "2021"
+description = "A spreadsheet that lives in plain text files"
+
+[dependencies]
+
+[profile.release]
+strip = true
