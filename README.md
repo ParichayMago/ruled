@@ -100,6 +100,13 @@ Formulas can use `+ - * / ^`, brackets, cell references, ranges such as
 `SUM`, `AVERAGE`, `MIN`, `MAX` and `COUNT` skip words and blank cells in a
 range, so a range can include a heading. Elsewhere, a blank cell counts as 0.
 
+Adding, subtracting and multiplying are exact in decimal, as on paper, so
+pounds and pence add up to the penny however long the column is, for totals
+up to 15 significant figures (just under ten trillion pounds). Dividing, `^`
+and anything worked out from them are accurate to about 15 figures and shown
+to at most ten decimal places, so round money that has been divided with
+`ROUND(x, 2)`.
+
 When a formula can't be worked out its cell shows an error code, and a line
 under the grid says why:
 

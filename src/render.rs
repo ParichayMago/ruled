@@ -3,18 +3,29 @@
 use crate::formula::{column_name, CellRef};
 use crate::sheet::Value;
 
-/// Shows a number with at most ten decimal places and no trailing zeros, so
+/// Shows a number as the shortest decimal that reads back as it, so
+/// 12345678.91 isn't shown as the nearby binary value it's stored as. Numbers
+/// that need more than ten decimal places are rounded to ten, so
 /// floating-point noise such as 0.1 + 0.2 = 0.30000000000000004 shows as 0.3.
 pub fn format_number(n: f64) -> String {
     if n.abs() >= 1e16 {
         return format!("{n:e}");
     }
-    let s = format!("{n:.10}");
-    let s = s.trim_end_matches('0').trim_end_matches('.');
+    let shortest = format!("{n}");
+    let s = match shortest.split_once('.') {
+        Some((_, fraction)) if fraction.len() > 10 => {
+            let rounded = format!("{n:.10}");
+            rounded
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string()
+        }
+        _ => shortest,
+    };
     if s == "-0" {
         "0".into()
     } else {
-        s.into()
+        s
     }
 }
 
@@ -265,6 +276,10 @@ mod tests {
         assert_eq!(format_number(-38.5), "-38.5");
         assert_eq!(format_number(1.0 / 3.0), "0.3333333333");
         assert_eq!(format_number(1e20), "1e20");
+        assert_eq!(format_number(120.0), "120");
+        assert_eq!(format_number(12345678.91), "12345678.91");
+        assert_eq!(format_number(1234567890123.45), "1234567890123.45");
+        assert_eq!(format_number(-9999999999999.99), "-9999999999999.99");
     }
 
     #[test]

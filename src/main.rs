@@ -1,4 +1,5 @@
 mod csv;
+mod decimal;
 mod formula;
 mod render;
 mod sheet;

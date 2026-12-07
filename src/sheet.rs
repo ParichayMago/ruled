@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::csv;
+use crate::decimal;
 use crate::formula::{self, CellRef, Expr, Op};
 
 /// What was written in a cell.
@@ -339,9 +340,9 @@ impl Evaluator<'_> {
             Expr::Binary(op, l, r) => {
                 let (l, r) = (self.number(l)?, self.number(r)?);
                 let n = match op {
-                    Op::Add => l + r,
-                    Op::Sub => l - r,
-                    Op::Mul => l * r,
+                    Op::Add => decimal::add(l, r),
+                    Op::Sub => decimal::sub(l, r),
+                    Op::Mul => decimal::mul(l, r),
                     Op::Div if r == 0.0 => {
                         return Err(error(ErrorKind::DivZero, "division by zero"))
                     }
@@ -413,7 +414,7 @@ impl Evaluator<'_> {
             }
         };
         let n = match name {
-            "SUM" => self.numbers(args)?.iter().sum(),
+            "SUM" => decimal::sum(&self.numbers(args)?),
             "MIN" => self
                 .numbers(args)?
                 .into_iter()
@@ -433,7 +434,7 @@ impl Evaluator<'_> {
                         format!("{name} has no numbers to average"),
                     ));
                 }
-                nums.iter().sum::<f64>() / nums.len() as f64
+                decimal::sum(&nums) / nums.len() as f64
             }
             "ABS" => {
                 arity(1..=1, "ABS(number)")?;
@@ -587,6 +588,17 @@ mod tests {
                 num(31.0)
             ]
         );
+    }
+
+    #[test]
+    fn money_adds_up_to_the_penny() {
+        let v = eval(
+            "150227.88,=A1,=A1\n193721.17,=B1+A2,=C1*1-A2*-1\n82269.65,=B2+A3,=C2+A3\n\
+             =SUM(A1:A3),=B3-A3-A2-A1,=AVERAGE(A1:A3)*3\n",
+        );
+        assert_eq!(v[2][1], num(426218.7));
+        assert_eq!(v[2][2], num(426218.7));
+        assert_eq!(v[3], vec![num(426218.7), num(0.0), num(426218.7)]);
     }
 
     #[test]
