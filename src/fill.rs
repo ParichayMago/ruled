@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::csv::{self, Field};
 use crate::formula::{self, Axis, CellRef};
+use crate::write;
 
 /// Cells to fill.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,8 +75,6 @@ fn other(axis: Axis) -> Axis {
 /// A row number is only for copying down, and a column letter only for
 /// copying right.
 pub fn fill(text: &str, targets: &[Target], axis: Axis) -> Result<Filled, String> {
-    let body = csv::without_bom(text);
-    let chars: Vec<char> = body.chars().collect();
     let rows = csv::parse(text);
     let (word, before) = match axis {
         Axis::Row => ("row", "above"),
@@ -218,43 +217,12 @@ pub fn fill(text: &str, targets: &[Target], axis: Axis) -> Result<Filled, String
         }
     }
 
-    let mut by_row: BTreeMap<usize, BTreeMap<usize, String>> = BTreeMap::new();
-    for (cell, (formula, quoted)) in &new {
-        by_row
-            .entry(cell.row)
-            .or_default()
-            .insert(cell.col, written(formula, *quoted));
-    }
-    let mut edits = Vec::new();
-    for (row, written) in by_row {
-        let fields = &rows[row];
-        let mut last = fields.len() - 1;
-        let mut added = String::new();
-        for (col, text) in &written {
-            if *col > last {
-                added.push_str(&",".repeat(col - last));
-                added.push_str(text);
-                last = *col;
-            }
-        }
-        // Before the cells that are already there, so that if the last of
-        // them is blank, what's added still goes after it.
-        let end = fields[fields.len() - 1].end;
-        edits.push((end..end, added));
-        for (col, text) in written {
-            if let Some(field) = fields.get(col) {
-                edits.push((field.start..field.end, text));
-            }
-        }
-    }
-    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
-    let mut out = chars;
-    for (range, text) in edits {
-        out.splice(range, text.chars());
-    }
-    let bom = &text[..text.len() - body.len()];
+    let written: HashMap<CellRef, String> = new
+        .iter()
+        .map(|(cell, (formula, quoted))| (*cell, write::formula(formula, *quoted)))
+        .collect();
     Ok(Filled {
-        text: bom.chars().chain(out).collect(),
+        text: write::cells(text, &rows, &written),
         filled: new.len(),
         replaced,
     })
@@ -281,21 +249,6 @@ fn formula_in(
         .get(cell.col)
         .filter(|f| f.text.trim().starts_with('='))
         .map(|f| (f.text.trim().to_string(), f.quoted)))
-}
-
-/// The formula as a CSV field: in quotes if the cell it was copied from was,
-/// or if it wouldn't read back the same without them.
-fn written(formula: &str, quoted: bool) -> String {
-    let plain = Field {
-        text: formula.to_string(),
-        end: formula.chars().count(),
-        ..Field::default()
-    };
-    if !quoted && csv::parse(formula) == [vec![plain]] {
-        formula.to_string()
-    } else {
-        format!("\"{}\"", formula.replace('"', "\"\""))
-    }
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {

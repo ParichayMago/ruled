@@ -6,7 +6,9 @@ mod fill;
 mod formula;
 mod layout;
 mod render;
+mod set;
 mod sheet;
+mod write;
 
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
@@ -19,6 +21,8 @@ Usage: ruled [--width N] [--today DATE] FILE.csv
        ruled [--width N] [--today DATE] -
                                     read the sheet from standard input
        ruled check [FILE.csv...]    list broken cells in each sheet
+       ruled set FILE.csv CELL VALUE
+                                    put a value or formula in one cell
        ruled insert FILE.csv ROW|COLUMN
                                     add a blank row or column, moving formulas
                                     to follow
@@ -33,6 +37,13 @@ ruled check works out each sheet without printing it, lists every cell
 whose formula went wrong, and exits with status 1 if there are any (or a
 sheet can't be read), so it can stop a git commit. With no file names it
 checks every .csv file in the current folder.
+
+ruled set rents.csv H13 £53.50 puts £53.50 in cell H13, leaving the rest
+of the file as it was, then shows row 13 worked out under the headings in
+row 1, and other cells whose values changed, such as totals. A formula
+that can't be read is refused. Put a formula in quotes, as in '=B13-C13',
+because brackets and some signs mean something to the shell. An empty
+value, '', empties the cell.
 
 ruled insert rents.csv 5 puts a blank row 5 in the file, moving the old
 row 5 and those below it down one. Formulas are changed to use the same
@@ -102,10 +113,15 @@ enum Parsed {
     Insert(String, formula::Axis, usize),
     /// A sheet and the row or column to take out, counted from zero.
     Delete(String, formula::Axis, usize),
+    /// A sheet, a cell and what to put in it.
+    Set(String, formula::CellRef, String),
     /// A sheet and the cells to fill from the cells above them.
     Fill(String, Vec<fill::Target>, formula::Axis),
     Help,
 }
+
+const SET_NEEDS: &str =
+    "set needs a sheet, a cell and what to put in it, such as: ruled set rents.csv H13 £53.50";
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
     let mut args = args.into_iter().peekable();
@@ -123,6 +139,22 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
         return Ok(Parsed::Check(paths));
     }
     let command = args.peek().cloned();
+    if command.as_deref() == Some("set") {
+        args.next();
+        let rest: Vec<String> = args.collect();
+        if matches!(rest.first().map(String::as_str), Some("-h" | "--help")) {
+            return Ok(Parsed::Help);
+        }
+        let [path, cell, value @ ..] = rest.as_slice() else {
+            return Err(SET_NEEDS.into());
+        };
+        if value.is_empty() {
+            return Err(SET_NEEDS.into());
+        }
+        let cell =
+            formula::CellRef::parse(cell).ok_or(format!("'{cell}' isn't a cell such as H13"))?;
+        return Ok(Parsed::Set(path.clone(), cell, value.join(" ")));
+    }
     if matches!(command.as_deref(), Some("insert" | "fill" | "delete")) {
         args.next();
         let mut plain = Vec::new();
@@ -438,6 +470,88 @@ fn fill(path: &str, targets: &[fill::Target], axis: formula::Axis) -> ExitCode {
     })
 }
 
+fn set(path: &str, cell: formula::CellRef, value: &str) -> ExitCode {
+    // The report goes to standard error when the sheet goes to standard
+    // output, and isn't fitted to a window there.
+    let max_width = if path == "-" { None } else { terminal_width() };
+    edit_sheet(path, |text, name| {
+        let done = set::set(text, cell, value)
+            .map_err(|message| format!("can't set {cell} in {name}: {message}"))?;
+        let was = if done.was.is_empty() {
+            "it was blank".to_string()
+        } else {
+            format!("it was {}", done.was)
+        };
+        if done.text == text {
+            let held = if done.was.is_empty() {
+                "nothing"
+            } else {
+                &done.was
+            };
+            return Ok((
+                done.text,
+                format!("{cell} in {name} already holds {held}; nothing changed.\n"),
+            ));
+        }
+        let mut report = if value.trim().is_empty() {
+            format!("Emptied {cell} in {name} ({was}).\n")
+        } else {
+            format!("Set {cell} in {name} to {} ({was}).\n", value.trim())
+        };
+
+        let today = date::today();
+        let before = sheet::Sheet::from_csv(text).evaluate_on(today);
+        let after = sheet::Sheet::from_csv(&done.text).evaluate_on(today);
+        let shown: Vec<usize> = if cell.row == 0 {
+            vec![0]
+        } else {
+            vec![0, cell.row]
+        };
+        report.push_str(&render::rows(&after, &shown, max_width));
+        for problem in render::problems(&after) {
+            let at = problem.split(':').next().and_then(formula::CellRef::parse);
+            if at.is_some_and(|at| at.row == cell.row) {
+                report.push_str(&format!("{problem}\n"));
+            }
+        }
+
+        // Other cells worked out from it, such as totals.
+        let get = |grid: &[Vec<sheet::Value>], row: usize, col: usize| {
+            let value = grid.get(row).and_then(|r| r.get(col));
+            let shown = value.map(render::value).unwrap_or_default();
+            if shown.is_empty() {
+                "blank".to_string()
+            } else {
+                shown
+            }
+        };
+        let mut changed = Vec::new();
+        for row in (0..after.len()).filter(|&r| r != cell.row) {
+            let cols = after[row].len().max(before.get(row).map_or(0, Vec::len));
+            for col in 0..cols {
+                let (old, new) = (get(&before, row, col), get(&after, row, col));
+                if old != new {
+                    changed.push(format!(
+                        "  {}: {old} → {new}",
+                        formula::CellRef { col, row }
+                    ));
+                }
+            }
+        }
+        const SHOWN: usize = 5;
+        if !changed.is_empty() {
+            report.push_str("Also changed:\n");
+            for line in changed.iter().take(SHOWN) {
+                report.push_str(&format!("{line}\n"));
+            }
+            if changed.len() > SHOWN {
+                report.push_str(&format!("  and {} more\n", changed.len() - SHOWN));
+            }
+        }
+        Ok((done.text, report))
+    })
+}
+
 /// The width of the terminal standard output goes to, if it is one.
 fn terminal_width() -> Option<usize> {
     use std::io::IsTerminal;
@@ -484,6 +598,7 @@ fn main() -> ExitCode {
         Ok(Parsed::Check(paths)) => return check(paths),
         Ok(Parsed::Insert(path, axis, at)) => return insert(&path, axis, at),
         Ok(Parsed::Fill(path, targets, axis)) => return fill(&path, &targets, axis),
+        Ok(Parsed::Set(path, cell, value)) => return set(&path, cell, &value),
         Ok(Parsed::Delete(path, axis, at)) => return delete(&path, axis, at),
         Ok(Parsed::Help) => {
             print!("{USAGE}");

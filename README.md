@@ -61,6 +61,38 @@ The hook runs in the top folder of the repository and checks the sheets as
 they are on disk. If `ruled` isn't on your `PATH`, write its full path
 instead. `git commit --no-verify` skips the hook when you need to.
 
+## Setting a cell
+
+`ruled set` puts something in one cell without opening the file, so you
+don't count commas along the row to find it. To record Ben's payment in
+the Paid column:
+
+```
+$ ruled set rents.csv H3 £53.50
+Set H3 in rents.csv to £53.50 (it was blank).
+  │ A    │ B      │ C    │ D      │ E       │ F           │ G      │ H      │ I      │ J
+──┼──────┼────────┼──────┼────────┼─────────┼─────────────┼────────┼────────┼────────┼───────
+1 │ Plot │ Tenant │ Size │ Rent   │ Deposit │ Key deposit │ Due    │ Paid   │ Owing  │ Status
+3 │ 2    │ Ben    │ full │ £42.00 │  £20.00 │       £5.00 │ £67.00 │ £53.50 │ £13.50 │ owes
+Also changed:
+  H6: £103.00 → £156.50
+  I6: £67.00 → £13.50
+```
+
+It says what the cell held before, shows the row worked out under the
+headings in row 1, and lists the other cells whose values changed, such
+as totals (the first five, and how many more). Only that cell changes in
+the file.
+
+Write the value as you would in the file: `£53.50`, `2026-10-01`,
+`"3"` for a label, or a formula. Words with a comma are put in quotes for
+you, and several words are put together, so `ruled set rents.csv B3 Ben
+Smith` works. Put a formula in single quotes, as in `ruled set rents.csv
+G3 '=D3+E3+F3'`, because brackets and some signs mean something to the
+shell. A formula that can't be read is refused, and the file is left as it
+was. `''` empties the cell. The row has to be in the sheet already (add it
+with `ruled insert`), but the cell can be past the end of its row.
+
 ## Adding a row
 
 `ruled insert` puts a blank row into a sheet's file and changes the

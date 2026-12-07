@@ -706,3 +706,81 @@ fn fill_right_copies_from_the_cell_on_the_left() {
     assert_eq!(code, 2);
     assert!(err.starts_with("ruled: unknown option --right"), "{err}");
 }
+
+#[test]
+fn set_puts_a_payment_in_and_shows_its_row_worked_out() {
+    let dir = std::env::temp_dir().join(format!("ruled-test-{}-set", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rents.csv");
+    std::fs::write(&path, RENTS).unwrap();
+    let path_str = path.to_str().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ruled"))
+        .args(["set", path_str, "C3", "£30.00"])
+        .output()
+        .unwrap();
+    let after = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "Set C3 in {path_str} to £30.00 (it was £20.00).\n\
+             \x20 │ A    │ B      │ C      │ D\n\
+             ──┼──────┼────────┼────────┼───────\n\
+             1 │ Plot │ Rent   │ Paid   │ Due\n\
+             3 │ 2    │ £42.00 │ £30.00 │ £12.00\n\
+             Also changed:\n  \
+             C6: £104.00 → £114.00\n  \
+             D6: £43.00 → £33.00\n"
+        )
+    );
+    assert_eq!(after, RENTS.replace("£42.00,£20.00", "£42.00,£30.00"));
+}
+
+#[test]
+fn set_from_standard_input_and_what_it_refuses() {
+    let sheet = "Item,Spent\nSeeds,\nTotal,=SUM(B2:B2)\n";
+    let (out, err, code) = ruled(&["set", "-", "B2", "-£5.50"], sheet);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "Item,Spent\nSeeds,-£5.50\nTotal,=SUM(B2:B2)\n");
+    assert!(
+        err.starts_with("Set B2 in the sheet to -£5.50 (it was blank).\n"),
+        "{err}"
+    );
+    assert!(
+        err.ends_with("Also changed:\n  B3: 0 → -£5.50\n"),
+        "{err}"
+    );
+    // Words are put together, and quoted if they need it.
+    let (out, _, code) = ruled(&["set", "-", "A2", "Seeds,", "late"], sheet);
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "Item,Spent\n\"Seeds, late\",\nTotal,=SUM(B2:B2)\n")
+    );
+    let (out, err, code) = ruled(&["set", "-", "B3", "=SUM(B2:"], sheet);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "ruled: can't set B3 in the sheet: =SUM(B2: can't be read: range B2: needs a cell after ':'\n"
+    );
+    let (out, err, code) = ruled(&["set", "-", "A1", "Item"], sheet);
+    assert_eq!((code, out.as_str()), (0, sheet));
+    assert_eq!(
+        err,
+        "A1 in the sheet already holds Item; nothing changed.\n"
+    );
+    let (_, err, code) = ruled(&["set", "-", "B2"], sheet);
+    assert_eq!(code, 2);
+    assert!(
+        err.starts_with("ruled: set needs a sheet, a cell and what to put in it"),
+        "{err}"
+    );
+    let (_, err, code) = ruled(&["set", "-", "B", "1"], sheet);
+    assert_eq!(code, 2);
+    assert!(
+        err.starts_with("ruled: 'B' isn't a cell such as H13"),
+        "{err}"
+    );
+}

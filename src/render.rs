@@ -122,6 +122,31 @@ fn truncate(s: &str, w: usize) -> String {
 /// split into parts printed one under another, each repeating the row
 /// numbers and column A.
 pub fn grid(values: &[Vec<Value>], max_width: Option<usize>) -> String {
+    let labels: Vec<usize> = (1..=values.len()).collect();
+    lay_out(values, &labels, max_width)
+}
+
+/// Like [`grid`], but only the rows listed, counted from zero, each with
+/// its own row number.
+pub fn rows(values: &[Vec<Value>], which: &[usize], max_width: Option<usize>) -> String {
+    let picked: Vec<Vec<Value>> = which
+        .iter()
+        .map(|&r| values.get(r).cloned().unwrap_or_default())
+        .collect();
+    let labels: Vec<usize> = which.iter().map(|r| r + 1).collect();
+    lay_out(&picked, &labels, max_width)
+}
+
+/// How a value is shown in a cell, such as `£53.50` or `#DIV/0!`.
+pub fn value(value: &Value) -> String {
+    match shown(value) {
+        Shown::Text(t) | Shown::Date(t) => t,
+        Shown::Number { whole, fraction } => format!("{whole}{fraction}"),
+    }
+}
+
+/// Lays out `values` with `labels` as their row numbers.
+fn lay_out(values: &[Vec<Value>], labels: &[usize], max_width: Option<usize>) -> String {
     let cols = values.iter().map(Vec::len).max().unwrap_or(0);
     if cols == 0 {
         return String::new();
@@ -155,7 +180,7 @@ pub fn grid(values: &[Vec<Value>], max_width: Option<usize>) -> String {
     for c in 0..cols {
         col_width[c] = col_width[c].max(number_width[c]);
     }
-    let label_width = width(&values.len().to_string());
+    let label_width = width(&labels.iter().max().copied().unwrap_or(0).to_string());
     let all: Vec<usize> = (0..cols).collect();
 
     let parts = match max_width {
@@ -223,7 +248,7 @@ pub fn grid(values: &[Vec<Value>], max_width: Option<usize>) -> String {
                     }
                 })
                 .collect();
-            out.push_str(&line(&(r + 1).to_string(), part, texts));
+            out.push_str(&line(&labels[r].to_string(), part, texts));
         }
     }
     out
