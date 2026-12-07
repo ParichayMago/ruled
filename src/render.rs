@@ -81,6 +81,7 @@ fn shown(value: &Value) -> Shown {
         // Line breaks and tabs inside a cell would break the grid.
         Value::Text(t) => Shown::Text(t.replace(['\n', '\r', '\t'], " ")),
         Value::Error(e) => Shown::Text(e.kind.code().into()),
+        Value::Bool(b) => Shown::Text(if *b { "TRUE" } else { "FALSE" }.into()),
         Value::Number(n) => shown_number(format_number(*n)),
         Value::Money(n) => shown_number(format_money(*n)),
         Value::Percent(n) => shown_number(format_percent(*n)),

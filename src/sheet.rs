@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::csv;
 use crate::date;
 use crate::decimal;
-use crate::formula::{self, CellRef, Expr, Op};
+use crate::formula::{self, CellRef, Cmp, Expr, Op};
 
 /// What was written in a cell.
 #[derive(Debug, Clone, PartialEq)]
@@ -178,6 +178,8 @@ pub enum Value {
     /// A date, as days since 1970-01-01.
     Date(i64),
     Text(String),
+    /// The answer to a comparison such as `D3>0`, shown as TRUE or FALSE.
+    Bool(bool),
     Error(CellError),
 }
 
@@ -349,11 +351,11 @@ impl Sheet {
     /// The formula cells that `expr` reads.
     fn dependencies(&self, expr: &Expr, out: &mut Vec<CellRef>) {
         match expr {
-            Expr::Number(_) | Expr::Money(_) | Expr::Percent(_) => {}
+            Expr::Number(_) | Expr::Money(_) | Expr::Percent(_) | Expr::Text(_) => {}
             Expr::Ref(r) => self.formula_cells_in(*r, *r, out),
             Expr::Range(a, b) => self.formula_cells_in(*a, *b, out),
             Expr::Neg(e) => self.dependencies(e, out),
-            Expr::Binary(_, l, r) => {
+            Expr::Binary(_, l, r) | Expr::Compare(_, l, r) => {
                 self.dependencies(l, out);
                 self.dependencies(r, out);
             }
@@ -446,12 +448,7 @@ impl Evaluator<'_> {
         }
         self.state.insert(cell, State::InProgress);
         let result = match parsed {
-            Ok(expr) => self.scalar(expr).map(|v| match v {
-                // A formula pointing at an empty cell shows 0, as in other
-                // spreadsheets. Date arithmetic can give a blank on purpose.
-                Value::Empty if matches!(expr, Expr::Ref(_)) => Value::Number(0.0),
-                v => v,
-            }),
+            Ok(expr) => self.result(expr),
             Err(msg) => Err(error(
                 ErrorKind::Syntax,
                 format!("can't read {source}: {msg}"),
@@ -468,12 +465,23 @@ impl Evaluator<'_> {
         value
     }
 
+    /// What a formula, or the part of an `IF` it picks, shows. One pointing
+    /// at an empty cell shows 0, as in other spreadsheets; date arithmetic
+    /// and `IF` can give a blank on purpose.
+    fn result(&mut self, expr: &Expr) -> Result<Value, CellError> {
+        match self.scalar(expr)? {
+            Value::Empty if matches!(expr, Expr::Ref(_)) => Ok(Value::Number(0.0)),
+            v => Ok(v),
+        }
+    }
+
     /// Evaluates an expression to a single value; errors come back as `Err`.
     fn scalar(&mut self, expr: &Expr) -> Result<Value, CellError> {
         match expr {
             Expr::Number(n) => Ok(Value::Number(*n)),
             Expr::Money(n) => Ok(Value::Money(*n)),
             Expr::Percent(n) => Ok(Value::Percent(*n)),
+            Expr::Text(t) => Ok(Value::Text(t.clone())),
             Expr::Ref(r) => match self.cell(*r) {
                 Value::Error(e) => Err(e),
                 v => Ok(v),
@@ -512,6 +520,10 @@ impl Evaluator<'_> {
                 };
                 finite(n, kind)
             }
+            Expr::Compare(cmp, l, r) => {
+                let (l, r) = (self.scalar(l)?, self.scalar(r)?);
+                compare(*cmp, &l, &r)
+            }
             Expr::Call(name, args) => self.call(name, args),
         }
     }
@@ -530,6 +542,10 @@ impl Evaluator<'_> {
                 ErrorKind::Value,
                 format!("'{t}' is text, not a number"),
             )),
+            Value::Bool(b) => Err(value_error(&format!(
+                "{} is a yes-or-no answer, not a number",
+                if b { "TRUE" } else { "FALSE" }
+            ))),
             Value::Error(e) => Err(e),
         }
     }
@@ -576,7 +592,7 @@ impl Evaluator<'_> {
                         Value::Percent(n) => add(Amount::new(n, Kind::Percent)),
                         Value::Date(days) => add(Amount::new(days as f64, Kind::Date)),
                         Value::Error(e) => return Err(e),
-                        Value::Empty | Value::Text(_) => {}
+                        Value::Empty | Value::Text(_) | Value::Bool(_) => {}
                     }
                 }
             }
@@ -599,6 +615,10 @@ impl Evaluator<'_> {
                 ))
             }
         };
+        if name == "IF" {
+            arity(2..=3, "IF(test, if true, if false)")?;
+            return self.choose(args);
+        }
         let not_dates = |kind: Kind| {
             if kind == Kind::Date {
                 Err(value_error(&format!(
@@ -651,6 +671,99 @@ impl Evaluator<'_> {
             }
         };
         finite(n, kind)
+    }
+}
+
+impl Evaluator<'_> {
+    /// `IF(test, if true, if false)`. Only the part it picks is worked out,
+    /// so `IF(B2=0, 0, A2/B2)` doesn't divide by zero. A blank test, such
+    /// as comparing a date with a payment not made yet, gives a blank, and
+    /// so does a missing `if false`.
+    fn choose(&mut self, args: &[Expr]) -> Result<Value, CellError> {
+        let test = match self.scalar(&args[0])? {
+            Value::Bool(b) => b,
+            Value::Number(n) | Value::Money(n) | Value::Percent(n) => n != 0.0,
+            Value::Empty => return Ok(Value::Empty),
+            Value::Text(t) => {
+                return Err(value_error(&format!(
+                    "IF needs a test such as D3>0, not the text '{t}'"
+                )))
+            }
+            Value::Date(_) => {
+                return Err(value_error(
+                    "IF needs a test such as D3>0, not a date; compare it, as in C2>B2",
+                ))
+            }
+            Value::Error(e) => return Err(e),
+        };
+        match args.get(if test { 1 } else { 2 }) {
+            Some(expr) => self.result(expr),
+            None => Ok(Value::Empty),
+        }
+    }
+}
+
+/// Compares two values. Numbers, money and percentages compare by size,
+/// dates by which is later, and words alphabetically, ignoring capitals. A
+/// blank is 0 next to a number and empty words next to words; next to a
+/// date it gives a blank, as taking a date from it does. Things of
+/// different sorts are never equal and can't be put in order.
+fn compare(cmp: Cmp, l: &Value, r: &Value) -> Result<Value, CellError> {
+    use std::cmp::Ordering;
+    for v in [l, r] {
+        if let Value::Error(e) = v {
+            return Err(e.clone());
+        }
+    }
+    enum Sort {
+        Blank,
+        Number(f64),
+        Date(i64),
+        Words(String),
+        Answer(bool),
+    }
+    let sort = |v: &Value| match v {
+        Value::Empty => Sort::Blank,
+        Value::Number(n) | Value::Money(n) | Value::Percent(n) => Sort::Number(*n),
+        Value::Date(d) => Sort::Date(*d),
+        Value::Text(t) => Sort::Words(t.to_lowercase()),
+        Value::Bool(b) => Sort::Answer(*b),
+        Value::Error(_) => Sort::Blank,
+    };
+    let describe = |s: &Sort| match s {
+        Sort::Blank => "a blank",
+        Sort::Number(_) => "a number",
+        Sort::Date(_) => "a date",
+        Sort::Words(_) => "text",
+        Sort::Answer(_) => "a yes-or-no answer",
+    };
+    let (l, r) = match (sort(l), sort(r)) {
+        (Sort::Blank, Sort::Date(_)) | (Sort::Date(_), Sort::Blank) => return Ok(Value::Empty),
+        (Sort::Blank, r @ Sort::Number(_)) => (Sort::Number(0.0), r),
+        (l @ Sort::Number(_), Sort::Blank) => (l, Sort::Number(0.0)),
+        (Sort::Blank, r @ Sort::Words(_)) => (Sort::Words(String::new()), r),
+        (l @ Sort::Words(_), Sort::Blank) => (l, Sort::Words(String::new())),
+        (Sort::Blank, r @ Sort::Answer(_)) => (Sort::Answer(false), r),
+        (l @ Sort::Answer(_), Sort::Blank) => (l, Sort::Answer(false)),
+        pair => pair,
+    };
+    let order = match (&l, &r) {
+        (Sort::Blank, Sort::Blank) => Some(Ordering::Equal),
+        (Sort::Number(a), Sort::Number(b)) => a.partial_cmp(b),
+        (Sort::Date(a), Sort::Date(b)) => Some(a.cmp(b)),
+        (Sort::Words(a), Sort::Words(b)) => Some(a.cmp(b)),
+        (Sort::Answer(a), Sort::Answer(b)) => Some(a.cmp(b)),
+        _ => None,
+    };
+    match (order, cmp) {
+        (Some(order), _) => Ok(Value::Bool(cmp.holds(order))),
+        (None, Cmp::Eq) => Ok(Value::Bool(false)),
+        (None, Cmp::Ne) => Ok(Value::Bool(true)),
+        (None, _) => Err(value_error(&format!(
+            "{} and {} can't be put in order",
+            describe(&l),
+            describe(&r)
+        ))),
     }
 }
 
@@ -1012,6 +1125,104 @@ mod tests {
                 ),
                 (V, "dates and numbers can't be mixed here"),
                 (V, "dates and numbers can't be mixed here"),
+            ]
+        );
+    }
+
+    #[test]
+    fn status_says_owes_or_paid() {
+        let v = eval(
+            "Tenant,Due,Paid,Owing,Status\n\
+             A,£42.00,£21.00,=B2-C2,=IF(D2>0,\"owes\",\"paid\")\n\
+             B,£21.00,£21.00,=B3-C3,=IF(D3>0,\"owes\",\"paid\")\n\
+             C,£21.00,£25.00,=B4-C4,=IF(D4>0,\"owes\",\"paid\")\n\
+             D,,,=B5-C5,=IF(D5>0,\"owes\",\"paid\")\n\
+             E,£0.10,£0.07,=B6-C6-0.03,=IF(D6>0,\"owes\",\"paid\")\n",
+        );
+        let status: Vec<&Value> = v[1..].iter().map(|row| &row[4]).collect();
+        let text = |t: &str| Value::Text(t.into());
+        assert_eq!(
+            status,
+            [
+                &text("owes"),
+                &text("paid"),
+                &text("paid"),
+                &text("paid"),
+                &text("paid")
+            ]
+        );
+    }
+
+    #[test]
+    fn comparisons() {
+        let v = eval(
+            ",2026-10-01,2026-10-08\n\
+             =1<2,=£5>=5,=10%=0.1,=0.1+0.2=0.3,=\"Paid\"=\"paid\",=\"a\"<\"b\",=A1=\"\",=A1=0,=A1<>1\n\
+             =C1>B1,=C1-B1=7,=A1>B1,=\"1\"=1,=B1<>5,=(1<2)=(2>1)\n\
+             =\"a\"<1,=C1>0,=(1<2)+1,=SUM(B2:C2)\n",
+        );
+        let (t, f) = (Value::Bool(true), Value::Bool(false));
+        assert_eq!(v[1], vec![t.clone(); 9]);
+        assert_eq!(
+            v[2][..6],
+            [t.clone(), t.clone(), Value::Empty, f, t.clone(), t]
+        );
+        let messages: Vec<String> = v[3][..3]
+            .iter()
+            .map(|cell| match cell {
+                Value::Error(e) => e.message.clone(),
+                other => panic!("expected an error, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "text and a number can't be put in order",
+                "a date and a number can't be put in order",
+                "TRUE is a yes-or-no answer, not a number",
+            ]
+        );
+        assert_eq!(v[3][3], num(0.0), "SUM skips yes-or-no answers");
+    }
+
+    #[test]
+    fn if_picks_one_part_and_works_out_only_that() {
+        let v = eval(
+            ",2026-10-01,2026-10-08\n\
+             =IF(0,1,2),=IF(£5,\"y\",\"n\"),=IF(1>2,\"y\"),=IF(A1=0,0,1/A1),=IF(1,A1,2),=IF(D1>B1,\"late\",\"on time\"),=if(C1>B1,C1-B1,0)\n\
+             =IF(\"x\",1,2),=IF(B1,1,2),=IF(1),=IF(1/0>0,1,2),=IF(1,2,3,4)\n",
+        );
+        assert_eq!(
+            v[1][..7],
+            [
+                num(2.0),
+                Value::Text("y".into()),
+                Value::Empty,
+                num(0.0),
+                num(0.0),
+                Value::Empty,
+                num(7.0)
+            ]
+        );
+        let errors: Vec<(ErrorKind, &str)> = v[2][..5]
+            .iter()
+            .map(|cell| match cell {
+                Value::Error(e) => (e.kind, e.message.as_str()),
+                other => panic!("expected an error, got {other:?}"),
+            })
+            .collect();
+        use ErrorKind::{DivZero, Value as V};
+        assert_eq!(
+            errors,
+            [
+                (V, "IF needs a test such as D3>0, not the text 'x'"),
+                (
+                    V,
+                    "IF needs a test such as D3>0, not a date; compare it, as in C2>B2"
+                ),
+                (V, "IF is written IF(test, if true, if false)"),
+                (DivZero, "division by zero"),
+                (V, "IF is written IF(test, if true, if false)"),
             ]
         );
     }

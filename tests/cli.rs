@@ -108,6 +108,23 @@ fn days_late_and_reminder_dates() {
     assert_eq!(code, 0, "{out}");
 }
 
+#[test]
+fn status_column_from_if() {
+    let sheet = "Tenant,Due,Paid,Owing,Status,Late?\n\
+                 A. Okafor,£42.00,£21.00,=B2-C2,=IF(D2>0,\"owes\",\"paid\"),=D2>0\n\
+                 J. Singh,£21.00,£21.00,=B3-C3,\"=IF(D3>0,\"\"owes\"\",\"\"paid\"\")\",=D3>0\n";
+    let (out, err, code) = ruled(&["-"], sheet);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    assert!(
+        out.contains("2 │ A. Okafor │ £42.00 │ £21.00 │ £21.00 │ owes   │ TRUE"),
+        "{out}"
+    );
+    assert!(
+        out.contains("3 │ J. Singh  │ £21.00 │ £21.00 │  £0.00 │ paid   │ FALSE"),
+        "{out}"
+    );
+}
+
 const RENT_ROLL: &str = "Plot,Tenant,Address,Notes,Due,Paid
 \"1\",Alexandra Featherstonehaugh,14 Orchard Close,Paid by standing order,25,25
 2A,J. Okafor,3 The Rise,,12.5,10

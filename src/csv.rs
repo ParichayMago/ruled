@@ -2,11 +2,13 @@
 //! contain commas, quotes or line breaks (`"Compost, 2 tonnes"`).
 //!
 //! To make formulas easy to type by hand, a field that starts with `=` keeps
-//! commas that are inside brackets, so `=SUM(A1,A2)` needs no quotes. Strict
-//! CSV writers quote such fields anyway, so their files read the same. If a
-//! formula's brackets are still open at the end of the line, it ends at its
-//! first comma instead, as plain CSV would read it, so one missing `)` can't
-//! swallow the rest of the row.
+//! commas that are inside brackets or inside the formula's own quoted words,
+//! so `=SUM(A1,A2)` and `=IF(D3>0,"owes, late","paid")` need no quotes.
+//! Strict CSV writers quote such fields anyway, doubling the quotes inside,
+//! so their files read the same. If a formula's brackets or quotes are still
+//! open at the end of the line, it ends at its first comma instead, as plain
+//! CSV would read it, so one missing `)` or `"` can't swallow the rest of the
+//! row.
 //!
 //! A quote that opens a field must close at the end of that field, just
 //! before a comma or the end of a line. One that doesn't, either because it
@@ -46,18 +48,21 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
     // The position just after the quote that opened the current quoted
     // field, and its line.
     let mut quote_start = (0, 0);
-    // How many brackets are open in an unquoted formula field.
+    // How many brackets are open in an unquoted formula field, and whether
+    // it's inside the formula's quoted words.
     let mut depth = 0usize;
-    // Where to go back to if the field's brackets never close: the position
-    // just after its first comma inside brackets, and the field's length
-    // before that comma.
+    let mut in_words = false;
+    // Where to go back to if the field's brackets or quotes never close: the
+    // position just after its first comma inside them, and the field's
+    // length before that comma.
     let mut rewind: Option<(usize, usize)> = None;
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;
 
     loop {
         let at_line_end = matches!(chars.get(i), None | Some('\n'));
-        if at_line_end && depth > 0 && !in_quotes {
+        if at_line_end && (depth > 0 || in_words) && !in_quotes {
+            in_words = false;
             if let Some((resume, len)) = rewind.take() {
                 field.truncate(len);
                 end_field(&mut field, &mut quoted, &mut row);
@@ -119,7 +124,20 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
             continue;
         }
         let in_formula = field.trim_start().starts_with('=');
+        if in_words && !matches!(c, '\r' | '\n') {
+            if c == '"' {
+                in_words = false;
+            } else if c == ',' {
+                rewind.get_or_insert((i, field.len()));
+            }
+            field.push(c);
+            continue;
+        }
         match c {
+            '"' if in_formula => {
+                in_words = true;
+                field.push(c);
+            }
             '"' if field.trim().is_empty() => {
                 field.clear();
                 in_quotes = true;
@@ -299,6 +317,35 @@ mod tests {
                 "B1"
             ]]
         );
+    }
+
+    #[test]
+    fn commas_and_brackets_inside_a_formula_s_words() {
+        assert_eq!(
+            parse(
+                "=IF(D3>0,\"owes\",\"paid\"),=IF(A1,\"a, b :)\",\"say \"\"hi\"\"\"),=\"x,y\",z\n"
+            ),
+            vec![vec![
+                "=IF(D3>0,\"owes\",\"paid\")",
+                "=IF(A1,\"a, b :)\",\"say \"\"hi\"\"\")",
+                "=\"x,y\"",
+                "z"
+            ]]
+        );
+        // Written by a strict CSV writer.
+        assert_eq!(
+            parse("\"=IF(D3>0,\"\"owes\"\",\"\"paid\"\")\",x\n"),
+            vec![vec!["=IF(D3>0,\"owes\",\"paid\")", "x"]]
+        );
+        // Words that never close end the formula at its first comma, and
+        // the quote is reported as not closing. The next lines are kept.
+        let text = "=IF(D3>0,\"owes,paid)\n=\"a,b\nc\n";
+        assert_eq!(
+            parse(text),
+            vec![vec!["=IF(D3>0", "owes,paid)"], vec!["=\"a", "b"], vec!["c"]]
+        );
+        assert_eq!(problems(text).len(), 1);
+        assert_eq!(problems(text)[0].0, 0);
     }
 
     #[test]

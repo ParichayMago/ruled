@@ -89,10 +89,12 @@ columns are lettered A, B, C…, so the cell in column D of line 2 is `D2`.
   the left. Quoted labels aren't counted by `SUM` and can't be used in
   arithmetic.
 - **Formulas** start with `=`: `=D2+E2`, `=F2+D3-E3`, `=SUM(D2:D7)`.
-  Commas inside a formula's brackets don't need quotes: `=ROUND(E9/6, 2)`.
+  Commas inside a formula's brackets or its own quoted words don't need the
+  cell to be quoted: `=ROUND(E9/6, 2)`, `=IF(D3>0,"owes","paid")`.
 
 Formulas can use `+ - * / ^`, brackets, cell references, ranges such as
-`D2:D7`, and these functions:
+`D2:D7`, words in double quotes such as `"owes"`, the comparisons
+`= <> < <= > >=`, and these functions:
 
 | Function | Gives |
 |---|---|
@@ -102,9 +104,20 @@ Formulas can use `+ - * / ^`, brackets, cell references, ranges such as
 | `COUNT(...)` | how many numbers there are |
 | `ROUND(x, places)` | `x` rounded half away from zero (`places` defaults to 0) |
 | `ABS(x)` | `x` without its sign |
+| `IF(test, if true, if false)` | one of the two, picked by a test such as `D3>0` |
 
 `SUM`, `AVERAGE`, `MIN`, `MAX` and `COUNT` skip words and blank cells in a
 range, so a range can include a heading. Elsewhere, a blank cell counts as 0.
+
+A comparison on its own shows `TRUE` or `FALSE`, and `IF` uses it to pick
+what to show: `=IF(D3>0,"owes","paid")`. Only the part it picks is worked
+out, so `=IF(B2=0,0,A2/B2)` doesn't divide by zero, and with no `if false`
+it shows a blank. Numbers, money and percentages compare by size, dates by
+which is later, and words alphabetically, ignoring capitals, so
+`=IF(E2="Paid",…)` matches `paid`. A blank cell is 0 next to a number and
+equals `""`, so `=IF(C2="","not paid","paid")` works. Things of
+different sorts, such as words and numbers, are never equal and can't be
+put in order. Only one comparison is allowed at a time without brackets.
 
 Anything worked out from money is money too, so `=SUM(B2:B7)` over rents of
 `£42.00` and `£11.50` shows `£53.50`. Formulas can write money as well:

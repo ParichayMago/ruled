@@ -1,5 +1,6 @@
-//! Cell references and the formula language: numbers, cell references,
-//! ranges, `+ - * / ^`, brackets and function calls such as `SUM(D2:D9)`.
+//! Cell references and the formula language: numbers, words in quotes, cell
+//! references, ranges, `+ - * / ^`, comparisons such as `D3>0`, brackets and
+//! function calls such as `SUM(D2:D9)`.
 
 use std::fmt;
 
@@ -68,6 +69,31 @@ pub enum Op {
     Pow,
 }
 
+/// A comparison: `=`, `<>`, `<`, `<=`, `>` or `>=`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Cmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Cmp {
+    pub fn holds(self, order: std::cmp::Ordering) -> bool {
+        use std::cmp::Ordering::*;
+        match self {
+            Cmp::Eq => order == Equal,
+            Cmp::Ne => order != Equal,
+            Cmp::Lt => order == Less,
+            Cmp::Le => order != Greater,
+            Cmp::Gt => order == Greater,
+            Cmp::Ge => order != Less,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Number(f64),
@@ -75,10 +101,13 @@ pub enum Expr {
     Money(f64),
     /// A percentage written with `%`, as the fraction it stands for: `5%` is 0.05.
     Percent(f64),
+    /// Words in double quotes, such as `"owes"`.
+    Text(String),
     Ref(CellRef),
     Range(CellRef, CellRef),
     Neg(Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
+    Compare(Cmp, Box<Expr>, Box<Expr>),
     Call(String, Vec<Expr>),
 }
 
@@ -87,12 +116,14 @@ enum Token {
     Number(f64),
     Money(f64),
     Percent(f64),
+    Text(String),
     Word(String),
     LParen,
     RParen,
     Comma,
     Colon,
     Op(char),
+    Cmp(Cmp),
 }
 
 fn tokenize(src: &str) -> Result<Vec<Token>, String> {
@@ -149,6 +180,37 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 i += 1;
             }
             tokens.push(Token::Word(chars[start..i].iter().collect()));
+        } else if c == '"' {
+            // Two quotes in a row stand for one quote in the words.
+            let mut text = String::new();
+            i += 1;
+            loop {
+                match chars.get(i) {
+                    None => return Err("the quote before the words isn't closed".into()),
+                    Some('"') if chars.get(i + 1) == Some(&'"') => {
+                        text.push('"');
+                        i += 2;
+                    }
+                    Some('"') => break,
+                    Some(&c) => {
+                        text.push(c);
+                        i += 1;
+                    }
+                }
+            }
+            i += 1;
+            tokens.push(Token::Text(text));
+        } else if matches!(c, '<' | '>' | '=') {
+            let (cmp, len) = match (c, chars.get(i + 1)) {
+                ('<', Some('=')) => (Cmp::Le, 2),
+                ('<', Some('>')) => (Cmp::Ne, 2),
+                ('>', Some('=')) => (Cmp::Ge, 2),
+                ('<', _) => (Cmp::Lt, 1),
+                ('>', _) => (Cmp::Gt, 1),
+                _ => (Cmp::Eq, 1),
+            };
+            tokens.push(Token::Cmp(cmp));
+            i += len;
         } else {
             tokens.push(match c {
                 '(' => Token::LParen,
@@ -174,7 +236,7 @@ pub fn parse(src: &str) -> Result<Expr, String> {
     if parser.tokens.is_empty() {
         return Err("empty formula".into());
     }
-    let expr = parser.sum()?;
+    let expr = parser.comparison()?;
     match parser.peek() {
         None => Ok(expr),
         Some(Token::RParen) => Err("unmatched ')'".into()),
@@ -187,12 +249,24 @@ fn describe(t: &Token) -> String {
         Token::Number(n) => format!("number {n}"),
         Token::Money(n) => format!("amount £{n}"),
         Token::Percent(n) => format!("percentage {}%", decimal::mul(*n, 100.0)),
+        Token::Text(t) => format!("\"{t}\""),
         Token::Word(w) => format!("'{w}'"),
         Token::LParen => "'('".into(),
         Token::RParen => "')'".into(),
         Token::Comma => "','".into(),
         Token::Colon => "':'".into(),
         Token::Op(c) => format!("'{c}'"),
+        Token::Cmp(cmp) => {
+            let op = match cmp {
+                Cmp::Eq => "=",
+                Cmp::Ne => "<>",
+                Cmp::Lt => "<",
+                Cmp::Le => "<=",
+                Cmp::Gt => ">",
+                Cmp::Ge => ">=",
+            };
+            format!("'{op}'")
+        }
     }
 }
 
@@ -221,6 +295,21 @@ impl Parser {
             }
             _ => None,
         }
+    }
+
+    /// Comparisons come last, so `D3-E3>0` compares the difference. There's
+    /// at most one, because `1<2<3` would compare a yes-or-no answer with 3.
+    fn comparison(&mut self) -> Result<Expr, String> {
+        let left = self.sum()?;
+        let Some(&Token::Cmp(cmp)) = self.peek() else {
+            return Ok(left);
+        };
+        self.pos += 1;
+        let right = self.sum()?;
+        if let Some(Token::Cmp(_)) = self.peek() {
+            return Err("only one comparison is allowed at a time".into());
+        }
+        Ok(Expr::Compare(cmp, Box::new(left), Box::new(right)))
     }
 
     fn sum(&mut self) -> Result<Expr, String> {
@@ -268,8 +357,9 @@ impl Parser {
             Some(Token::Number(n)) => Ok(Expr::Number(n)),
             Some(Token::Money(n)) => Ok(Expr::Money(n)),
             Some(Token::Percent(n)) => Ok(Expr::Percent(n)),
+            Some(Token::Text(t)) => Ok(Expr::Text(t)),
             Some(Token::LParen) => {
-                let inner = self.sum()?;
+                let inner = self.comparison()?;
                 match self.next() {
                     Some(Token::RParen) => Ok(inner),
                     _ => Err("missing ')'".into()),
@@ -306,7 +396,7 @@ impl Parser {
             return Ok(args);
         }
         loop {
-            args.push(self.sum()?);
+            args.push(self.comparison()?);
             match self.next() {
                 Some(Token::Comma) => {}
                 Some(Token::RParen) => return Ok(args),
@@ -402,6 +492,56 @@ mod tests {
         assert!(parse("£5%").is_err());
         assert!(parse("B2%").is_err());
         assert!(parse("5%%").is_err());
+    }
+
+    #[test]
+    fn comparisons_and_words() {
+        let cmp = |c, l, r| Expr::Compare(c, Box::new(l), Box::new(r));
+        assert_eq!(
+            parse("IF(D3>0,\"owes\",\"paid\")").unwrap(),
+            Expr::Call(
+                "IF".into(),
+                vec![
+                    cmp(Cmp::Gt, Expr::Ref(r("D3")), Expr::Number(0.0)),
+                    Expr::Text("owes".into()),
+                    Expr::Text("paid".into()),
+                ]
+            )
+        );
+        let sub = Expr::Binary(
+            Op::Sub,
+            Box::new(Expr::Ref(r("B2"))),
+            Box::new(Expr::Ref(r("C2"))),
+        );
+        assert_eq!(
+            parse("B2-C2>=0").unwrap(),
+            cmp(Cmp::Ge, sub, Expr::Number(0.0))
+        );
+        for (src, c) in [
+            ("A1=1", Cmp::Eq),
+            ("A1<>1", Cmp::Ne),
+            ("A1<1", Cmp::Lt),
+            ("A1<=1", Cmp::Le),
+            ("A1>1", Cmp::Gt),
+            ("A1>=1", Cmp::Ge),
+        ] {
+            assert_eq!(
+                parse(src).unwrap(),
+                cmp(c, Expr::Ref(r("A1")), Expr::Number(1.0)),
+                "{src}"
+            );
+        }
+        assert!(parse("A1> =1").is_err());
+        assert_eq!(
+            parse("\"say \"\"hi\"\"\"").unwrap(),
+            Expr::Text("say \"hi\"".into())
+        );
+        assert_eq!(parse("\"\"").unwrap(), Expr::Text(String::new()));
+        assert!(parse("(A1>0)").is_ok());
+        assert!(parse("1<2<3").unwrap_err().contains("one comparison"));
+        assert!(parse("\"owes").unwrap_err().contains("isn't closed"));
+        assert!(parse("A1>").is_err());
+        assert!(parse("A1==1").is_err());
     }
 
     #[test]
