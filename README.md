@@ -30,6 +30,37 @@ window.
   `--width`, so `ruled sheet.csv | less -S` shows everything with sideways
   scrolling.
 
+## Checking sheets before a commit
+
+`ruled check` works out sheets without printing them and lists every cell
+whose formula went wrong, one per line:
+
+```
+$ ruled check rents.csv budget.csv plots.csv
+rents.csv: C4: #ERROR! can't read =SUM(C2:C13: missing ')' after function arguments
+plots.csv: F9: #NAME? there is no function called SUMM
+Checked 3 sheets: 2 broken cells in 2 sheets.
+```
+
+With no file names it checks every `.csv` file in the current folder. It
+exits with status 1 if any cell is broken or a sheet can't be read, and 0
+otherwise. Only the cell where a mistake is gets listed, not the cells that
+use it.
+
+To run it before every commit, save this as `.git/hooks/pre-commit` in the
+folder with your sheets and make it executable (`chmod +x
+.git/hooks/pre-commit`):
+
+```sh
+#!/bin/sh
+# Stop the commit if any sheet has a broken cell.
+exec ruled check
+```
+
+The hook runs in the top folder of the repository and checks the sheets as
+they are on disk. If `ruled` isn't on your `PATH`, write its full path
+instead. `git commit --no-verify` skips the hook when you need to.
+
 ## Building
 
 ```

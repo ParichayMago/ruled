@@ -11,6 +11,12 @@ ruled: a spreadsheet that lives in a plain text file
 
 Usage: ruled [--width N] FILE.csv   work out the sheet and print it as a grid
        ruled [--width N] -          read the sheet from standard input
+       ruled check [FILE.csv...]    list broken cells in each sheet
+
+ruled check works out each sheet without printing it, lists every cell
+whose formula went wrong, and exits with status 1 if there are any (or a
+sheet can't be read), so it can stop a git commit. With no file names it
+checks every .csv file in the current folder.
 
 In a terminal the grid fits the window: long words are shortened with …,
 and if that isn't enough the columns are printed in parts, one under
@@ -34,12 +40,26 @@ struct Options {
 }
 
 enum Parsed {
-    Run(Options),
+    Show(Options),
+    Check(Vec<String>),
     Help,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> {
-    let mut args = args.into_iter();
+    let mut args = args.into_iter().peekable();
+    if args.peek().map(String::as_str) == Some("check") {
+        args.next();
+        let mut paths = Vec::new();
+        for arg in args {
+            match arg.as_str() {
+                "-h" | "--help" => return Ok(Parsed::Help),
+                "-" => paths.push(arg),
+                _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
+                _ => paths.push(arg),
+            }
+        }
+        return Ok(Parsed::Check(paths));
+    }
     let mut path = None;
     let mut width = None;
     while let Some(arg) = args.next() {
@@ -56,11 +76,107 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
         } else if arg.starts_with('-') && arg != "-" {
             return Err(format!("unknown option {arg}"));
         } else if path.replace(arg).is_some() {
-            return Err("give just one sheet".into());
+            return Err(
+                "give just one sheet to show (to check several: ruled check FILE...)".into(),
+            );
         }
     }
     let path = path.ok_or("which sheet? give a file name, or - for standard input")?;
-    Ok(Parsed::Run(Options { path, width }))
+    Ok(Parsed::Show(Options { path, width }))
+}
+
+fn read_sheet(path: &str) -> io::Result<String> {
+    if path == "-" {
+        let mut text = String::new();
+        io::stdin().read_to_string(&mut text)?;
+        Ok(text)
+    } else {
+        std::fs::read_to_string(path)
+    }
+}
+
+/// The `.csv` files in the current folder, sorted by name.
+fn sheets_here() -> io::Result<Vec<String>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(".")? {
+        let path = entry?.path();
+        let is_csv = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+        if is_csv && path.is_file() {
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                paths.push(name.to_string());
+            }
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+fn check(mut paths: Vec<String>) -> ExitCode {
+    if paths.is_empty() {
+        paths = match sheets_here() {
+            Ok(paths) if !paths.is_empty() => paths,
+            Ok(_) => {
+                eprintln!("ruled: there are no .csv files in this folder to check");
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                eprintln!("ruled: can't list this folder: {e}");
+                return ExitCode::from(2);
+            }
+        };
+    }
+
+    let mut out = String::new();
+    let (mut broken_cells, mut broken_sheets, mut unreadable) = (0, 0, 0);
+    for path in &paths {
+        let text = match read_sheet(path) {
+            Ok(text) => text,
+            Err(e) => {
+                out.push_str(&format!("{path}: can't read it: {e}\n"));
+                unreadable += 1;
+                continue;
+            }
+        };
+        let problems = render::problems(&sheet::Sheet::from_csv(&text).evaluate());
+        for problem in &problems {
+            out.push_str(&format!("{path}: {problem}\n"));
+        }
+        if !problems.is_empty() {
+            broken_cells += problems.len();
+            broken_sheets += 1;
+        }
+    }
+
+    let checked = count(paths.len(), "sheet", "sheets");
+    if broken_cells == 0 {
+        out.push_str(&format!("Checked {checked}: no broken cells."));
+    } else {
+        out.push_str(&format!(
+            "Checked {checked}: {} in {}.",
+            count(broken_cells, "broken cell", "broken cells"),
+            count(broken_sheets, "sheet", "sheets"),
+        ));
+    }
+    if unreadable > 0 {
+        out.push_str(&format!(
+            " {} couldn't be read.",
+            count(unreadable, "sheet", "sheets")
+        ));
+    }
+    out.push('\n');
+    let _ = io::stdout().write_all(out.as_bytes());
+
+    if broken_cells > 0 || unreadable > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// The width of the terminal standard output goes to, if it is one.
@@ -105,7 +221,8 @@ fn window_columns() -> Option<usize> {
 
 fn main() -> ExitCode {
     let options = match parse_args(std::env::args().skip(1)) {
-        Ok(Parsed::Run(options)) => options,
+        Ok(Parsed::Show(options)) => options,
+        Ok(Parsed::Check(paths)) => return check(paths),
         Ok(Parsed::Help) => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -123,13 +240,7 @@ fn main() -> ExitCode {
         None => terminal_width(),
     };
 
-    let text = if path == "-" {
-        let mut text = String::new();
-        io::stdin().read_to_string(&mut text).map(|_| text)
-    } else {
-        std::fs::read_to_string(path)
-    };
-    let text = match text {
+    let text = match read_sheet(path) {
         Ok(text) => text,
         Err(e) => {
             eprintln!("ruled: can't read {path}: {e}");

@@ -97,6 +97,106 @@ fn bad_width() {
     assert!(err.starts_with("ruled: --width needs a number"), "{err}");
 }
 
+/// Runs ruled in a fresh folder holding `files`.
+fn ruled_in(dir_name: &str, files: &[(&str, &str)], args: &[&str]) -> (String, String, i32) {
+    let dir = std::env::temp_dir().join(format!("ruled-test-{}-{dir_name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_ruled"))
+        .args(args)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+        out.status.code().unwrap(),
+    )
+}
+
+const GOOD: &str = "Due,Paid\n25,20\n=SUM(A2:A2),=SUM(B2:B2)\n";
+const BROKEN: &str =
+    "Due,Paid,Owing\n25,20,=A2-B2\n=SUM(A2:A2,=SUM(B2:B2),=SUMM(C2:C2)\n,,=A3-B3\n";
+
+#[test]
+fn check_lists_broken_cells_for_each_sheet_and_fails() {
+    let files = [
+        ("rents.csv", BROKEN),
+        ("budget.csv", GOOD),
+        ("plots.csv", "=1/0\n"),
+    ];
+    let (out, err, code) = ruled_in(
+        "broken",
+        &files,
+        &["check", "rents.csv", "budget.csv", "plots.csv"],
+    );
+    assert_eq!(err, "");
+    assert_eq!(code, 1);
+    assert_eq!(
+        out,
+        "rents.csv: A3: #ERROR! can't read =SUM(A2:A2: missing ')' after function arguments\n\
+         rents.csv: C3: #NAME? there is no function called SUMM\n\
+         plots.csv: A1: #DIV/0! division by zero\n\
+         Checked 3 sheets: 3 broken cells in 2 sheets.\n"
+    );
+}
+
+#[test]
+fn check_passes_clean_sheets() {
+    let files = [("budget.csv", GOOD), ("rents.csv", GOOD)];
+    let (out, _, code) = ruled_in("clean", &files, &["check", "budget.csv", "rents.csv"]);
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "Checked 2 sheets: no broken cells.\n")
+    );
+}
+
+#[test]
+fn check_with_no_names_checks_every_csv_here() {
+    let files = [
+        ("rents.csv", BROKEN),
+        ("budget.CSV", GOOD),
+        ("notes.txt", "=1/0\n"),
+        ("a.csv", "=1/0\n"),
+    ];
+    let (out, _, code) = ruled_in("all", &files, &["check"]);
+    assert_eq!(code, 1);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "a.csv: A1: #DIV/0! division by zero");
+    assert!(lines[1].starts_with("rents.csv: A3: "), "{out}");
+    assert_eq!(lines[3], "Checked 3 sheets: 3 broken cells in 2 sheets.");
+
+    let (_, err, code) = ruled_in("none", &[("notes.txt", "")], &["check"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("no .csv files"), "{err}");
+}
+
+#[test]
+fn check_fails_when_a_sheet_cannot_be_read() {
+    let (out, _, code) = ruled_in(
+        "missing",
+        &[("a.csv", GOOD)],
+        &["check", "a.csv", "gone.csv"],
+    );
+    assert_eq!(code, 1);
+    assert!(out.starts_with("gone.csv: can't read it: "), "{out}");
+    assert!(
+        out.ends_with("Checked 2 sheets: no broken cells. 1 sheet couldn't be read.\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn showing_two_sheets_points_to_check() {
+    let (_, err, code) = ruled(&["a.csv", "b.csv"], "");
+    assert_eq!(code, 2);
+    assert!(err.contains("ruled check"), "{err}");
+}
+
 #[test]
 fn missing_file() {
     let (out, err, code) = ruled(&["no-such-file.csv"], "");
