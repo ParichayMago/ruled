@@ -105,6 +105,8 @@ Formulas can use `+ - * / ^`, brackets, cell references, ranges such as
 | `ROUND(x, places)` | `x` rounded half away from zero (`places` defaults to 0) |
 | `ABS(x)` | `x` without its sign |
 | `IF(test, if true, if false)` | one of the two, picked by a test such as `D3>0` |
+| `COUNTIF(range, test)` | how many cells in the range pass the test |
+| `SUMIF(range, test, range to add)` | the total of the cells to add whose partner in the first range passes |
 
 `SUM`, `AVERAGE`, `MIN`, `MAX` and `COUNT` skip words and blank cells in a
 range, so a range can include a heading. Elsewhere, a blank cell counts as 0.
@@ -118,6 +120,18 @@ which is later, and words alphabetically, ignoring capitals, so
 equals `""`, so `=IF(C2="","not paid","paid")` works. Things of
 different sorts, such as words and numbers, are never equal and can't be
 put in order. Only one comparison is allowed at a time without brackets.
+
+`SUMIF` and `COUNTIF` take a test in quotes: `=SUMIF(C2:C13,"half",D2:D13)`
+adds the rents in column D on rows where column C says half, and
+`=COUNTIF(I2:I13,">0")` counts the tenants who still owe. A test is a word
+or value to match, such as `"half"` or `"2026-10-01"`, or a comparison and
+a value, such as `">0"`, `">=£20"` or `"<>paid"`. It can also be a cell
+holding the test. Words match ignoring capitals, `*` stands for any run of
+characters and `?` for any one, so `"half*"` matches `Half plot`; write
+`~*` or `~?` for the character itself. Cells that can't be compared with
+the test, such as words against `">0"`, don't pass. A blank cell only
+passes `""`, which counts blanks, or a `<>` test. The two ranges in `SUMIF`
+must be the same size, and without the range to add it adds up the first.
 
 Anything worked out from money is money too, so `=SUM(B2:B7)` over rents of
 `£42.00` and `£11.50` shows `£53.50`. Formulas can write money as well:

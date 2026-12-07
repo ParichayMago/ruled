@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use crate::criteria::Criterion;
 use crate::csv;
 use crate::date;
 use crate::decimal;
@@ -77,6 +78,25 @@ fn parse_number(s: &str) -> Option<f64> {
         s.parse().ok().filter(|n: &f64| n.is_finite())
     } else {
         None
+    }
+}
+
+/// What `s` would be if it were typed into a cell on its own, such as the
+/// `0` in the test `">0"`.
+pub fn typed_value(s: &str) -> Value {
+    let s = s.trim();
+    if s.is_empty() {
+        Value::Empty
+    } else if let Some(n) = parse_money(s) {
+        Value::Money(n)
+    } else if let Some(n) = parse_percent(s) {
+        Value::Percent(n)
+    } else if let Some(days) = date::parse(s) {
+        Value::Date(days)
+    } else if let Some(n) = parse_number(s) {
+        Value::Number(n)
+    } else {
+        Value::Text(s.into())
     }
 }
 
@@ -615,9 +635,23 @@ impl Evaluator<'_> {
                 ))
             }
         };
-        if name == "IF" {
-            arity(2..=3, "IF(test, if true, if false)")?;
-            return self.choose(args);
+        match name {
+            "IF" => {
+                arity(2..=3, "IF(test, if true, if false)")?;
+                return self.choose(args);
+            }
+            "COUNTIF" => {
+                arity(2..=2, "COUNTIF(range, test)")?;
+                return self.count_if(args);
+            }
+            "SUMIF" => {
+                arity(
+                    2..=3,
+                    "SUMIF(range, test) or SUMIF(range, test, range to add)",
+                )?;
+                return self.sum_if(args);
+            }
+            _ => {}
         }
         let not_dates = |kind: Kind| {
             if kind == Kind::Date {
@@ -703,12 +737,121 @@ impl Evaluator<'_> {
     }
 }
 
+/// The corners of a range given to `name`, top left first.
+fn range_arg(name: &str, arg: &Expr) -> Result<(CellRef, CellRef), CellError> {
+    let (a, b) = match arg {
+        Expr::Range(a, b) => (*a, *b),
+        Expr::Ref(r) => (*r, *r),
+        _ => {
+            return Err(value_error(&format!(
+                "{name} needs a range of cells such as C2:C13 here"
+            )))
+        }
+    };
+    let top = CellRef {
+        col: a.col.min(b.col),
+        row: a.row.min(b.row),
+    };
+    let bottom = CellRef {
+        col: a.col.max(b.col),
+        row: a.row.max(b.row),
+    };
+    Ok((top, bottom))
+}
+
+impl Evaluator<'_> {
+    /// `COUNTIF(range, test)`: how many cells in the range pass the test.
+    fn count_if(&mut self, args: &[Expr]) -> Result<Value, CellError> {
+        let (top, bottom) = range_arg("COUNTIF", &args[0])?;
+        let test = Criterion::new(self.scalar(&args[1])?);
+        let last_row = bottom.row.min(self.sheet.row_count().saturating_sub(1));
+        let last_col = bottom.col.min(self.sheet.col_count().saturating_sub(1));
+        let (mut count, mut seen) = (0u64, 0u64);
+        for row in top.row..=last_row {
+            for col in top.col..=last_col {
+                seen += 1;
+                match self.cell(CellRef { col, row }) {
+                    Value::Error(e) => return Err(e),
+                    v if test.matches(&v) => count += 1,
+                    _ => {}
+                }
+            }
+        }
+        // The rest of the range is past the edge of the sheet, so blank.
+        if test.matches(&Value::Empty) {
+            let size = (bottom.row - top.row + 1) as u64 * (bottom.col - top.col + 1) as u64;
+            count += size - seen;
+        }
+        Ok(Value::Number(count as f64))
+    }
+
+    /// `SUMIF(range, test, range to add)`: the total of the cells to add
+    /// whose partner in the first range, in the same place, passes the test.
+    /// Without a range to add, the first range is added up.
+    fn sum_if(&mut self, args: &[Expr]) -> Result<Value, CellError> {
+        let (top, bottom) = range_arg("SUMIF", &args[0])?;
+        let test = Criterion::new(self.scalar(&args[1])?);
+        let (add_top, add_bottom) = match args.get(2) {
+            Some(arg) => range_arg("SUMIF", arg)?,
+            None => (top, bottom),
+        };
+        let (rows, cols) = (bottom.row - top.row + 1, bottom.col - top.col + 1);
+        if (
+            add_bottom.row - add_top.row + 1,
+            add_bottom.col - add_top.col + 1,
+        ) != (rows, cols)
+        {
+            return Err(value_error(&format!(
+                "SUMIF's ranges {top}:{bottom} and {add_top}:{add_bottom} need to be the same size"
+            )));
+        }
+        // Pairs past the edge of the sheet are both blank, so add nothing.
+        let on_sheet = |start: usize, end: usize, size: usize| end.min(size.saturating_sub(start));
+        let (sheet_rows, sheet_cols) = (self.sheet.row_count(), self.sheet.col_count());
+        let rows = on_sheet(top.row, rows, sheet_rows).max(on_sheet(add_top.row, rows, sheet_rows));
+        let cols = on_sheet(top.col, cols, sheet_cols).max(on_sheet(add_top.col, cols, sheet_cols));
+        let mut nums = Vec::new();
+        let mut kind = Kind::Plain;
+        for dr in 0..rows {
+            for dc in 0..cols {
+                let tested = self.cell(CellRef {
+                    col: top.col + dc,
+                    row: top.row + dr,
+                });
+                if let Value::Error(e) = tested {
+                    return Err(e);
+                }
+                if !test.matches(&tested) {
+                    continue;
+                }
+                let (n, k) =
+                    match self.cell(CellRef {
+                        col: add_top.col + dc,
+                        row: add_top.row + dr,
+                    }) {
+                        Value::Number(n) => (n, Kind::Plain),
+                        Value::Money(n) => (n, Kind::Money),
+                        Value::Percent(n) => (n, Kind::Percent),
+                        Value::Date(_) => return Err(value_error(
+                            "SUMIF can't add up dates; MIN and MAX give the earliest and latest",
+                        )),
+                        Value::Error(e) => return Err(e),
+                        Value::Empty | Value::Text(_) | Value::Bool(_) => continue,
+                    };
+                nums.push(n);
+                kind = kind.and(k);
+            }
+        }
+        finite(decimal::sum(&nums), kind)
+    }
+}
+
 /// Compares two values. Numbers, money and percentages compare by size,
 /// dates by which is later, and words alphabetically, ignoring capitals. A
 /// blank is 0 next to a number and empty words next to words; next to a
 /// date it gives a blank, as taking a date from it does. Things of
 /// different sorts are never equal and can't be put in order.
-fn compare(cmp: Cmp, l: &Value, r: &Value) -> Result<Value, CellError> {
+pub fn compare(cmp: Cmp, l: &Value, r: &Value) -> Result<Value, CellError> {
     use std::cmp::Ordering;
     for v in [l, r] {
         if let Value::Error(e) = v {
@@ -1223,6 +1366,90 @@ mod tests {
                 (V, "IF is written IF(test, if true, if false)"),
                 (DivZero, "division by zero"),
                 (V, "IF is written IF(test, if true, if false)"),
+            ]
+        );
+    }
+
+    #[test]
+    fn rent_by_plot_size_and_tenants_who_owe() {
+        let mut csv = String::from("Plot,Tenant,Size,Rent,Paid,Owing\n");
+        for (plot, size, rent, paid) in [
+            ("1", "full", "£42.00", "£42.00"),
+            ("2A", "half", "£21.00", "£10.50"),
+            ("2B", "Half", "£21.00", "£21.00"),
+            ("3", "full", "£42.00", ""),
+            ("4", "half", "£21.00", "£25.00"),
+        ] {
+            csv.push_str(&format!("{plot},T,{size},{rent},{paid},=D{{r}}-E{{r}}\n"));
+        }
+        let csv: String = csv
+            .lines()
+            .enumerate()
+            .map(|(i, line)| line.replace("{r}", &(i + 1).to_string()) + "\n")
+            .collect();
+        let csv = csv
+            + "\n\n\n\n\n\n\n\
+             =SUMIF(C2:C13,\"full\",D2:D13),=SUMIF(C2:C13,\"half\",D2:D13),=COUNTIF(F2:F13,\">0\"),\
+             =SUMIF(F2:F13,\">0\"),=COUNTIF(C2:C13,\"half\"),=COUNTIF(E2:E13,\"\"),=SUMIF(C2:C13,A15,D2:D13)\n\
+             full\n";
+        let v = eval(&csv);
+        let money = Value::Money;
+        assert_eq!(
+            v[13][..7],
+            [
+                money(84.0),
+                money(63.0),
+                num(2.0),
+                money(52.5),
+                num(3.0),
+                num(8.0),
+                money(84.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn sumif_and_countif_problems() {
+        let v = eval(
+            "a,1\n=1/0,2\n\
+             =SUMIF(A1:A2,\"a\",B1:B3),=SUMIF(1,\"a\"),=COUNTIF(A1:A2,\"a\"),=COUNTIF(A1:A9),=SUMIF(B1:B2,\">0\",A1:A2),=COUNTIF(F1:F3,\">0\")\n\
+             2026-10-01,=SUMIF(A4:A4,\">0\",A4:A4),=SUMIF(B1:B2,\">1\",A4:A5),=COUNTIF(A1:A99999,\"<>\")\n",
+        );
+        let messages: Vec<&str> = v[2]
+            .iter()
+            .map(|cell| match cell {
+                Value::Error(e) => e.message.as_str(),
+                other => panic!("expected an error, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "SUMIF's ranges A1:A2 and B1:B3 need to be the same size",
+                "SUMIF needs a range of cells such as C2:C13 here",
+                "division by zero",
+                "COUNTIF is written COUNTIF(range, test)",
+                "division by zero",
+                "F3 (=COUNTIF(F1:F3,\">0\")) ends up depending on its own value",
+            ]
+        );
+        assert_eq!(v[3][1], num(0.0), "a date isn't above the number 0");
+        assert_eq!(v[3][2], num(0.0), "A5 is blank");
+        assert_eq!(kind(&v[3][3]), ErrorKind::DivZero);
+        let v = eval(
+            "2026-10-01,1,=SUMIF(B1,1,A1),=COUNTIF(A1:A99999,\"<>\"),=COUNTIF(B1:B99999,\"\")\n",
+        );
+        assert_eq!(
+            v[0][2..],
+            [
+                Value::Error(CellError {
+                    kind: ErrorKind::Value,
+                    message: "SUMIF can't add up dates; MIN and MAX give the earliest and latest"
+                        .into(),
+                    origin: CellRef::parse("C1"),
+                }),
+                num(1.0),
+                num(99998.0)
             ]
         );
     }

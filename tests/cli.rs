@@ -125,6 +125,29 @@ fn status_column_from_if() {
     );
 }
 
+#[test]
+fn agm_report_by_plot_size() {
+    let sheet = "Plot,Tenant,Size,Rent,Paid,Due,Paid on,Notes,Owing\n\
+                 1,A. Okafor,full,£42.00,£42.00,2026-10-01,2026-09-28,,=D2-E2\n\
+                 2A,J. Singh,half,£21.00,£10.50,2026-10-01,2026-10-03,,=D3-E3\n\
+                 2B,M. Byrne,half,£21.00,,2026-10-01,,,=D4-E4\n\
+                 \n\n\n\n\n\n\n\n\n\
+                 Full plots,=SUMIF(C2:C13,\"full\",D2:D13)\n\
+                 Half plots,=SUMIF(C2:C13,\"half\",D2:D13)\n\
+                 Still owe,=COUNTIF(I2:I13,\">0\")\n";
+    let (out, err, code) = ruled(&["-"], sheet);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    for line in [
+        "14 │ Full plots │    £42.00 │",
+        "15 │ Half plots │    £42.00 │",
+        "16 │ Still owe  │      2    │",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+    let (out, _, code) = ruled(&["check", "-"], sheet);
+    assert_eq!(code, 0, "{out}");
+}
+
 const RENT_ROLL: &str = "Plot,Tenant,Address,Notes,Due,Paid
 \"1\",Alexandra Featherstonehaugh,14 Orchard Close,Paid by standing order,25,25
 2A,J. Okafor,3 The Rise,,12.5,10

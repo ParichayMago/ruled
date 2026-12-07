@@ -1,3 +1,4 @@
+mod criteria;
 mod csv;
 mod date;
 mod decimal;
