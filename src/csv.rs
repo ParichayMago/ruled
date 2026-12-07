@@ -3,7 +3,10 @@
 //!
 //! To make formulas easy to type by hand, a field that starts with `=` keeps
 //! commas that are inside brackets, so `=SUM(A1,A2)` needs no quotes. Strict
-//! CSV writers quote such fields anyway, so their files read the same.
+//! CSV writers quote such fields anyway, so their files read the same. If a
+//! formula's brackets are still open at the end of the line, it ends at its
+//! first comma instead, as plain CSV would read it, so one missing `)` can't
+//! swallow the rest of the row.
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Field {
@@ -29,13 +32,30 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
     }
     // How many brackets are open in an unquoted formula field.
     let mut depth = 0usize;
-    let mut chars = text.chars().peekable();
+    // Where to go back to if the field's brackets never close: the position
+    // just after its first comma inside brackets, and the field's length
+    // before that comma.
+    let mut rewind: Option<(usize, usize)> = None;
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
 
-    while let Some(c) = chars.next() {
+    loop {
+        let at_line_end = matches!(chars.get(i), None | Some('\n'));
+        if at_line_end && depth > 0 && !in_quotes {
+            if let Some((resume, len)) = rewind.take() {
+                field.truncate(len);
+                end_field(&mut field, &mut quoted, &mut row);
+                depth = 0;
+                i = resume;
+                continue;
+            }
+        }
+        let Some(&c) = chars.get(i) else { break };
+        i += 1;
         if in_quotes {
             if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
+                if chars.get(i) == Some(&'"') {
+                    i += 1;
                     field.push('"');
                 } else {
                     in_quotes = false;
@@ -60,11 +80,18 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
                 depth = depth.saturating_sub(1);
                 field.push(c);
             }
-            ',' if depth > 0 => field.push(c),
-            ',' => end_field(&mut field, &mut quoted, &mut row),
-            '\r' if chars.peek() == Some(&'\n') => {}
+            ',' if depth > 0 => {
+                rewind.get_or_insert((i, field.len()));
+                field.push(c);
+            }
+            ',' => {
+                rewind = None;
+                end_field(&mut field, &mut quoted, &mut row);
+            }
+            '\r' if chars.get(i) == Some(&'\n') => {}
             '\n' => {
                 depth = 0;
+                rewind = None;
                 end_field(&mut field, &mut quoted, &mut row);
                 rows.push(std::mem::take(&mut row));
             }
@@ -141,8 +168,34 @@ mod tests {
                 "B1"
             ]]
         );
-        // An unclosed bracket doesn't swallow the following lines.
-        assert_eq!(parse("=SUM(A1,2\nb\n"), vec![vec!["=SUM(A1,2"], vec!["b"]]);
+    }
+
+    #[test]
+    fn unclosed_bracket_does_not_swallow_the_row() {
+        assert_eq!(
+            parse("Total,=SUM(D2:D13,=SUM(E2:E13),=ROUND(F2, 2),=D14-E14\nb\n"),
+            vec![
+                vec![
+                    "Total",
+                    "=SUM(D2:D13",
+                    "=SUM(E2:E13)",
+                    "=ROUND(F2, 2)",
+                    "=D14-E14"
+                ],
+                vec!["b"],
+            ]
+        );
+        // A broken formula at the end of the file, and two on one line.
+        assert_eq!(parse("=SUM(A1,2"), vec![vec!["=SUM(A1", "2"]]);
+        assert_eq!(
+            parse("=MAX(A1,=MIN(B1,x\n"),
+            vec![vec!["=MAX(A1", "=MIN(B1", "x"]]
+        );
+        // A quoted field after the broken formula is read again from its start.
+        assert_eq!(
+            parse("=SUM(A1,\"Compost, 2 tonnes\",3\r\n"),
+            vec![vec!["=SUM(A1", "Compost, 2 tonnes", "3"]]
+        );
     }
 
     #[test]

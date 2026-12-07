@@ -605,6 +605,19 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_bracket_only_breaks_its_own_cell() {
+        let v = eval("Due,Paid\n25,20\n12.5,12.5\n=SUM(A2:A3,=SUM(B2:B3),=A4-B4\n,,=B4-A4\n");
+        assert_eq!(kind(&v[3][0]), ErrorKind::Syntax);
+        assert_eq!(v[3][1], num(32.5));
+        assert_eq!(kind(&v[3][2]), ErrorKind::Syntax);
+        assert_eq!(kind(&v[4][2]), ErrorKind::Syntax);
+        let v = eval("Due,Paid\n25,20\n=SUM(A2:A2),=SUM(B2:B2,=B3-A3\n");
+        assert_eq!(v[2][0], num(25.0));
+        assert_eq!(kind(&v[2][1]), ErrorKind::Syntax);
+        assert_eq!(kind(&v[2][2]), ErrorKind::Syntax);
+    }
+
+    #[test]
     fn a_total_inside_its_own_range_is_a_cycle() {
         let v = eval("1\n2\n=SUM(A1:A3)\n");
         assert_eq!(kind(&v[2][0]), ErrorKind::Cycle);
