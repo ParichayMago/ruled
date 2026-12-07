@@ -7,12 +7,26 @@ the formulas and prints the result as a lined-up grid.
 ```
 $ ruled examples/allotment.csv
    │ A             │ B                 │ C         │ D      │ E        │ F
-───┼───────────────┼───────────────────┼───────────┼────────┼──────────┼─────────
+───┼───────────────┼───────────────────┼───────────┼────────┼──────────┼────────
  1 │ Date          │ Item              │ Category  │ Income │ Spending │ Balance
  2 │ 2026-01-10    │ Membership fees   │ Subs      │ 240    │          │  240
  3 │ 2026-02-03    │ Seed potatoes     │ Supplies  │        │    38.5  │  201.5
  ...
 ```
+
+## Fitting the window
+
+In a terminal, the grid is fitted to the window so rows don't wrap. Long
+words are shortened with `…` first (never below 10 characters, and numbers
+are never shortened). If the sheet is still too wide, its columns are
+printed in parts, one under another; each part repeats the row numbers and,
+if it's narrow, column A, so you can tell which row is which.
+
+- `ruled --width 100 sheet.csv` fits the grid to 100 characters instead.
+- `ruled --width 0 sheet.csv` never shortens anything.
+- Output sent to a file or another program is full width unless you give
+  `--width`, so `ruled sheet.csv | less -S` shows everything with sideways
+  scrolling.
 
 ## Building
 
