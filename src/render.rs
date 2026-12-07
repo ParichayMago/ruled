@@ -1,7 +1,7 @@
 //! Printing worked-out values as a lined-up grid.
 
 use crate::formula::{column_name, CellRef};
-use crate::sheet::Value;
+use crate::sheet::{round, Value};
 
 /// Shows a number as the shortest decimal that reads back as it, so
 /// 12345678.91 isn't shown as the nearby binary value it's stored as. Numbers
@@ -29,6 +29,22 @@ pub fn format_number(n: f64) -> String {
     }
 }
 
+/// Shows an amount of money in pounds and pence, such as £53.50 or -£5.00.
+pub fn format_money(n: f64) -> String {
+    // Past about £10 trillion an f64 can't hold pence, so there's nothing to round.
+    let pounds = if n.abs() < 1e13 {
+        round(n.abs(), 2.0)
+    } else {
+        n.abs()
+    };
+    let pounds = format!("{pounds:.2}");
+    if n < 0.0 && pounds != "0.00" {
+        format!("-£{pounds}")
+    } else {
+        format!("£{pounds}")
+    }
+}
+
 enum Shown {
     Text(String),
     Number { whole: String, fraction: String },
@@ -44,14 +60,16 @@ fn shown(value: &Value) -> Shown {
         // Line breaks and tabs inside a cell would break the grid.
         Value::Text(t) => Shown::Text(t.replace(['\n', '\r', '\t'], " ")),
         Value::Error(e) => Shown::Text(e.kind.code().into()),
-        Value::Number(n) => {
-            let s = format_number(*n);
-            let split = s.find('.').unwrap_or(s.len());
-            Shown::Number {
-                whole: s[..split].into(),
-                fraction: s[split..].into(),
-            }
-        }
+        Value::Number(n) => shown_number(format_number(*n)),
+        Value::Money(n) => shown_number(format_money(*n)),
+    }
+}
+
+fn shown_number(s: String) -> Shown {
+    let split = s.find('.').unwrap_or(s.len());
+    Shown::Number {
+        whole: s[..split].into(),
+        fraction: s[split..].into(),
     }
 }
 
@@ -293,6 +311,41 @@ mod tests {
             "2 │ Seed potatoes │  38.5",
             "3 │ Water         │ 162.18",
             "4 │ Fees          │ -38.5",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(grid(&values, None), expected);
+    }
+
+    #[test]
+    fn money_formatting() {
+        assert_eq!(format_money(53.5), "£53.50");
+        assert_eq!(format_money(42.0), "£42.00");
+        assert_eq!(format_money(-5.0), "-£5.00");
+        assert_eq!(format_money(2.675), "£2.68");
+        assert_eq!(format_money(100.0 / 3.0), "£33.33");
+        assert_eq!(format_money(-0.001), "£0.00");
+        assert_eq!(format_money(9_999_999_999_999.99), "£9999999999999.99");
+        assert_eq!(format_money(1e15), "£1000000000000000.00");
+    }
+
+    #[test]
+    fn money_lines_up_with_numbers() {
+        let values = Sheet::from_csv(
+            "Rent,Paid,Due
+£42.00,£21.00,=A2-B2
+£11.5,£0,=A3-B3
+=SUM(A2:A3),1.25,=C2-C3
+",
+        )
+        .evaluate();
+        let expected = [
+            "  │ A      │ B      │ C",
+            "──┼────────┼────────┼───────",
+            "1 │ Rent   │ Paid   │ Due",
+            "2 │ £42.00 │ £21.00 │ £21.00",
+            "3 │ £11.50 │  £0.00 │ £11.50",
+            "4 │ £53.50 │   1.25 │  £9.50",
             "",
         ]
         .join("\n");

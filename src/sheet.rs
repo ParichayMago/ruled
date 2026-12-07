@@ -11,6 +11,8 @@ use crate::formula::{self, CellRef, Expr, Op};
 pub enum Content {
     Empty,
     Number(f64),
+    /// An amount written with `£`, such as `£42.00`.
+    Money(f64),
     Text(String),
     Formula {
         source: String,
@@ -25,6 +27,8 @@ impl Content {
     /// Reads a cell. Quotes make a cell that looks like a number into a
     /// label, such as plot `"3"` next to plot `3A`. Quoted formulas are
     /// still worked out, because CSV writers quote formulas containing commas.
+    /// Amounts with `£` are money even in quotes, which CSV writers put
+    /// around `£1,234.56`.
     pub fn from_field(field: &csv::Field) -> Content {
         let quoted = field.quoted;
         let field = field.text.trim();
@@ -35,6 +39,8 @@ impl Content {
                 source: field.to_string(),
                 parsed: formula::parse(src),
             }
+        } else if let Some(n) = parse_money(field) {
+            Content::Money(n)
         } else if let Some(n) = parse_number(field).filter(|_| !quoted) {
             Content::Number(n)
         } else {
@@ -63,6 +69,36 @@ fn parse_number(s: &str) -> Option<f64> {
     } else {
         None
     }
+}
+
+/// Accepts amounts such as `£42`, `£42.00`, `-£5.50`, `£-5.50` or
+/// `£1,234.56`.
+fn parse_money(s: &str) -> Option<f64> {
+    let (minus, s) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    let s = s.strip_prefix('£')?;
+    let (minus, s) = match s.strip_prefix('-') {
+        Some(rest) if !minus => (true, rest),
+        Some(_) => return None,
+        None => (minus, s),
+    };
+    let (whole, fraction) = s.split_once('.').unwrap_or((s, ""));
+    let groups: Vec<&str> = whole.split(',').collect();
+    let grouped = groups.len() == 1
+        || (matches!(groups[0].len(), 1..=3) && groups[1..].iter().all(|g| g.len() == 3));
+    let digits = whole.replace(',', "");
+    let all_digits = |t: &str| t.chars().all(|c| c.is_ascii_digit());
+    if !grouped
+        || !all_digits(&digits)
+        || !all_digits(fraction)
+        || digits.len() + fraction.len() == 0
+    {
+        return None;
+    }
+    let n: f64 = format!("0{digits}.{fraction}0").parse().ok()?;
+    Some(if minus { -n } else { n }).filter(|n| n.is_finite())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,8 +154,17 @@ fn error(kind: ErrorKind, message: impl Into<String>) -> CellError {
 pub enum Value {
     Empty,
     Number(f64),
+    /// An amount of money: a `£` cell or anything worked out from one.
+    Money(f64),
     Text(String),
     Error(CellError),
+}
+
+/// A number, and whether it's an amount of money.
+#[derive(Debug, Clone, Copy)]
+struct Amount {
+    n: f64,
+    money: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -209,7 +254,7 @@ impl Sheet {
     /// The formula cells that `expr` reads.
     fn dependencies(&self, expr: &Expr, out: &mut Vec<CellRef>) {
         match expr {
-            Expr::Number(_) => {}
+            Expr::Number(_) | Expr::Money(_) => {}
             Expr::Ref(r) => self.formula_cells_in(*r, *r, out),
             Expr::Range(a, b) => self.formula_cells_in(*a, *b, out),
             Expr::Neg(e) => self.dependencies(e, out),
@@ -286,6 +331,7 @@ impl Evaluator<'_> {
         let (source, parsed) = match self.sheet.get(cell) {
             Content::Empty => return Value::Empty,
             Content::Number(n) => return Value::Number(*n),
+            Content::Money(n) => return Value::Money(*n),
             Content::Text(t) => return Value::Text(t.clone()),
             Content::Unreadable(e) => return Value::Error(e.clone()),
             Content::Formula { source, parsed } => (source, parsed),
@@ -328,6 +374,7 @@ impl Evaluator<'_> {
     fn scalar(&mut self, expr: &Expr) -> Result<Value, CellError> {
         match expr {
             Expr::Number(n) => Ok(Value::Number(*n)),
+            Expr::Money(n) => Ok(Value::Money(*n)),
             Expr::Ref(r) => match self.cell(*r) {
                 Value::Error(e) => Err(e),
                 v => Ok(v),
@@ -336,9 +383,19 @@ impl Evaluator<'_> {
                 ErrorKind::Value,
                 format!("the range {a}:{b} needs a function around it, such as SUM({a}:{b})"),
             )),
-            Expr::Neg(inner) => Ok(Value::Number(-self.number(inner)?)),
+            Expr::Neg(inner) => {
+                let x = self.number(inner)?;
+                finite(-x.n, x.money)
+            }
             Expr::Binary(op, l, r) => {
                 let (l, r) = (self.number(l)?, self.number(r)?);
+                // Money divided by money is a share of it, such as 0.25, not money.
+                let money = match op {
+                    Op::Add | Op::Sub | Op::Mul => l.money || r.money,
+                    Op::Div => l.money && !r.money,
+                    Op::Pow => l.money,
+                };
+                let (l, r) = (l.n, r.n);
                 let n = match op {
                     Op::Add => decimal::add(l, r),
                     Op::Sub => decimal::sub(l, r),
@@ -349,16 +406,20 @@ impl Evaluator<'_> {
                     Op::Div => l / r,
                     Op::Pow => l.powf(r),
                 };
-                finite(n)
+                finite(n, money)
             }
             Expr::Call(name, args) => self.call(name, args),
         }
     }
 
-    fn number(&mut self, expr: &Expr) -> Result<f64, CellError> {
+    fn number(&mut self, expr: &Expr) -> Result<Amount, CellError> {
         match self.scalar(expr)? {
-            Value::Empty => Ok(0.0),
-            Value::Number(n) => Ok(n),
+            Value::Empty => Ok(Amount {
+                n: 0.0,
+                money: false,
+            }),
+            Value::Number(n) => Ok(Amount { n, money: false }),
+            Value::Money(n) => Ok(Amount { n, money: true }),
             Value::Text(t) => Err(error(
                 ErrorKind::Value,
                 format!("'{t}' is text, not a number"),
@@ -368,15 +429,19 @@ impl Evaluator<'_> {
     }
 
     /// The numbers in a function's arguments. Text and empty cells inside
-    /// references are skipped, so `SUM(D1:D9)` can include a heading.
-    fn numbers(&mut self, args: &[Expr]) -> Result<Vec<f64>, CellError> {
+    /// references are skipped, so `SUM(D1:D9)` can include a heading. Also
+    /// says whether any of them is money.
+    fn numbers(&mut self, args: &[Expr]) -> Result<(Vec<f64>, bool), CellError> {
         let mut out = Vec::new();
+        let mut money = false;
         for arg in args {
             let (a, b) = match arg {
                 Expr::Range(a, b) => (*a, *b),
                 Expr::Ref(r) => (*r, *r),
                 other => {
-                    out.push(self.number(other)?);
+                    let x = self.number(other)?;
+                    out.push(x.n);
+                    money |= x.money;
                     continue;
                 }
             };
@@ -393,13 +458,17 @@ impl Evaluator<'_> {
                 for col in a.col.min(b.col)..=last_col {
                     match self.cell(CellRef { col, row }) {
                         Value::Number(n) => out.push(n),
+                        Value::Money(n) => {
+                            out.push(n);
+                            money = true;
+                        }
                         Value::Error(e) => return Err(e),
                         Value::Empty | Value::Text(_) => {}
                     }
                 }
             }
         }
-        Ok(out)
+        Ok((out, money))
     }
 
     fn call(&mut self, name: &str, args: &[Expr]) -> Result<Value, CellError> {
@@ -413,41 +482,40 @@ impl Evaluator<'_> {
                 ))
             }
         };
-        let n = match name {
-            "SUM" => decimal::sum(&self.numbers(args)?),
-            "MIN" => self
-                .numbers(args)?
-                .into_iter()
-                .reduce(f64::min)
-                .unwrap_or(0.0),
-            "MAX" => self
-                .numbers(args)?
-                .into_iter()
-                .reduce(f64::max)
-                .unwrap_or(0.0),
-            "COUNT" => self.numbers(args)?.len() as f64,
+        let (n, money) = match name {
+            "SUM" => {
+                let (nums, money) = self.numbers(args)?;
+                (decimal::sum(&nums), money)
+            }
+            "MIN" | "MAX" => {
+                let (nums, money) = self.numbers(args)?;
+                let pick = if name == "MIN" { f64::min } else { f64::max };
+                (nums.into_iter().reduce(pick).unwrap_or(0.0), money)
+            }
+            "COUNT" => (self.numbers(args)?.0.len() as f64, false),
             "AVERAGE" | "AVG" => {
-                let nums = self.numbers(args)?;
+                let (nums, money) = self.numbers(args)?;
                 if nums.is_empty() {
                     return Err(error(
                         ErrorKind::DivZero,
                         format!("{name} has no numbers to average"),
                     ));
                 }
-                decimal::sum(&nums) / nums.len() as f64
+                (decimal::sum(&nums) / nums.len() as f64, money)
             }
             "ABS" => {
                 arity(1..=1, "ABS(number)")?;
-                self.number(&args[0])?.abs()
+                let x = self.number(&args[0])?;
+                (x.n.abs(), x.money)
             }
             "ROUND" => {
                 arity(1..=2, "ROUND(number) or ROUND(number, places)")?;
                 let x = self.number(&args[0])?;
                 let places = match args.get(1) {
-                    Some(p) => self.number(p)?.trunc(),
+                    Some(p) => self.number(p)?.n.trunc(),
                     None => 0.0,
                 };
-                round(x, places)
+                (round(x.n, places), x.money)
             }
             _ => {
                 return Err(error(
@@ -456,24 +524,26 @@ impl Evaluator<'_> {
                 ))
             }
         };
-        finite(n)
+        finite(n, money)
     }
 }
 
-fn finite(n: f64) -> Result<Value, CellError> {
-    if n.is_finite() {
-        Ok(Value::Number(n))
-    } else {
+fn finite(n: f64, money: bool) -> Result<Value, CellError> {
+    if !n.is_finite() {
         Err(error(
             ErrorKind::Num,
             "the result is too large or not a real number",
         ))
+    } else if money {
+        Ok(Value::Money(n))
+    } else {
+        Ok(Value::Number(n))
     }
 }
 
 /// Rounds half away from zero. The scaled value is first snapped to nine
 /// decimal places so that, say, 2.675 (stored as 2.67499999…) rounds to 2.68.
-fn round(x: f64, places: f64) -> f64 {
+pub fn round(x: f64, places: f64) -> f64 {
     let snap = |y: f64| ((y * 1e9).round() / 1e9).round();
     // Dividing by a power of ten written as a whole number keeps results
     // like ROUND(1234, -2) exact.
@@ -586,6 +656,82 @@ mod tests {
                 num(30.0),
                 num(3.0),
                 num(31.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_amounts_of_money() {
+        let v =
+            eval("£42.00,£21,-£5.50,£-5.50,\"£1,234.56\",£.5,£0,£1,23,£,£-,-£-1,£42p,£1e3,£ 4,\"£12,34\"\n");
+        let money = Value::Money;
+        let text = |t: &str| Value::Text(t.into());
+        assert_eq!(
+            v[0],
+            vec![
+                money(42.0),
+                money(21.0),
+                money(-5.5),
+                money(-5.5),
+                money(1234.56),
+                money(0.5),
+                money(0.0),
+                // Unquoted, £1,23 is two cells.
+                money(1.0),
+                num(23.0),
+                text("£"),
+                text("£-"),
+                text("-£-1"),
+                text("£42p"),
+                text("£1e3"),
+                text("£ 4"),
+                text("£12,34"),
+            ]
+        );
+    }
+
+    #[test]
+    fn whatever_is_worked_out_from_money_is_money() {
+        let money = Value::Money;
+        let v = eval(
+            "Rent,Paid,Due\n£42.00,£21.00,=A2-B2\n£11.50,,=A3-B3\n\
+             =SUM(A2:A3),=SUM(B2:B3),=SUM(C2:C3)\n\
+             =A2*2,=A2/4,=A2/B2,=A2^2,=-A2,=2-A2\n\
+             =AVERAGE(A2:A3),=MIN(A2:A3),=MAX(A2:B3),=COUNT(A2:B3),=ROUND(A2/3,2),=ABS(-A2)\n\
+             =A2+£0.50,=£5,=1+2,=SUM(1,2),=B3,=SUM(A2:A3)-A4\n",
+        );
+        assert_eq!(v[3][..3], [money(53.5), money(21.0), money(32.5)]);
+        assert_eq!(
+            v[4],
+            vec![
+                money(84.0),
+                money(10.5),
+                num(2.0),
+                money(1764.0),
+                money(-42.0),
+                money(-40.0)
+            ]
+        );
+        assert_eq!(
+            v[5],
+            vec![
+                money(26.75),
+                money(11.5),
+                money(42.0),
+                num(3.0),
+                money(14.0),
+                money(42.0)
+            ]
+        );
+        assert_eq!(
+            v[6],
+            vec![
+                money(42.5),
+                money(5.0),
+                num(3.0),
+                num(3.0),
+                num(0.0),
+                money(0.0)
             ]
         );
     }

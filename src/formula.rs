@@ -69,6 +69,8 @@ pub enum Op {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     Number(f64),
+    /// An amount written with `£`, such as `£5.50`.
+    Money(f64),
     Ref(CellRef),
     Range(CellRef, CellRef),
     Neg(Box<Expr>),
@@ -79,6 +81,7 @@ pub enum Expr {
 #[derive(Debug, Clone, PartialEq)]
 enum Token {
     Number(f64),
+    Money(f64),
     Word(String),
     LParen,
     RParen,
@@ -95,7 +98,11 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
         let c = chars[i];
         if c.is_whitespace() {
             i += 1;
-        } else if c.is_ascii_digit() || c == '.' {
+        } else if c.is_ascii_digit() || c == '.' || c == '£' {
+            let money = c == '£';
+            if money {
+                i += 1;
+            }
             let start = i;
             while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
                 i += 1;
@@ -113,10 +120,17 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
                 }
             }
             let text: String = chars[start..i].iter().collect();
+            if money && text.is_empty() {
+                return Err("'£' needs an amount after it, such as £5.50".into());
+            }
             let n = text
                 .parse()
                 .map_err(|_| format!("'{text}' is not a number"))?;
-            tokens.push(Token::Number(n));
+            tokens.push(if money {
+                Token::Money(n)
+            } else {
+                Token::Number(n)
+            });
         } else if c.is_ascii_alphabetic() || c == '$' || c == '_' {
             let start = i;
             while i < chars.len()
@@ -161,6 +175,7 @@ pub fn parse(src: &str) -> Result<Expr, String> {
 fn describe(t: &Token) -> String {
     match t {
         Token::Number(n) => format!("number {n}"),
+        Token::Money(n) => format!("amount £{n}"),
         Token::Word(w) => format!("'{w}'"),
         Token::LParen => "'('".into(),
         Token::RParen => "')'".into(),
@@ -240,6 +255,7 @@ impl Parser {
     fn primary(&mut self) -> Result<Expr, String> {
         match self.next() {
             Some(Token::Number(n)) => Ok(Expr::Number(n)),
+            Some(Token::Money(n)) => Ok(Expr::Money(n)),
             Some(Token::LParen) => {
                 let inner = self.sum()?;
                 match self.next() {
@@ -343,6 +359,21 @@ mod tests {
             )
         );
         assert_eq!(parse("PI()").unwrap(), Expr::Call("PI".into(), vec![]));
+    }
+
+    #[test]
+    fn amounts_of_money() {
+        assert_eq!(
+            parse("A1-£5.50").unwrap(),
+            Expr::Binary(
+                Op::Sub,
+                Box::new(Expr::Ref(r("A1"))),
+                Box::new(Expr::Money(5.5))
+            )
+        );
+        assert_eq!(parse("-£2").unwrap(), Expr::Neg(Box::new(Expr::Money(2.0))));
+        assert!(parse("£").unwrap_err().contains("needs an amount"));
+        assert!(parse("£A1").is_err());
     }
 
     #[test]

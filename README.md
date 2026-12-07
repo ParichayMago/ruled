@@ -76,6 +76,8 @@ Each line is a row and commas separate the cells. Row 1 is the first line,
 columns are lettered A, B, C…, so the cell in column D of line 2 is `D2`.
 
 - **Numbers**: `240`, `38.50`, `-12`, `1e3`.
+- **Money**: `£42.00`, `£42`, `-£5.50`. Write thousands as `"£1,234.56"`, in
+  quotes because of the comma. Money is shown in pounds and pence, `£42.00`.
 - **Words**: anything else, such as `Seed potatoes` or `2026-01-10`. Put double
   quotes around words that contain a comma: `"Compost, 2 tonnes"`.
 - **Labels that look like numbers**: put them in double quotes. In a plot
@@ -100,11 +102,17 @@ Formulas can use `+ - * / ^`, brackets, cell references, ranges such as
 `SUM`, `AVERAGE`, `MIN`, `MAX` and `COUNT` skip words and blank cells in a
 range, so a range can include a heading. Elsewhere, a blank cell counts as 0.
 
+Anything worked out from money is money too, so `=SUM(B2:B7)` over rents of
+`£42.00` and `£11.50` shows `£53.50`. Formulas can write money as well:
+`=B2-£5`. Two things aren't money: money divided by money, which is a share
+such as `0.25`, and `COUNT`.
+
 Adding, subtracting and multiplying are exact in decimal, as on paper, so
 pounds and pence add up to the penny however long the column is, for totals
 up to 15 significant figures (just under ten trillion pounds). Dividing, `^`
-and anything worked out from them are accurate to about 15 figures and shown
-to at most ten decimal places, so round money that has been divided with
+and anything worked out from them are accurate to about 15 figures. They're
+shown to at most ten decimal places, or to the penny for money, but later
+formulas use the unrounded value, so round money that has been divided with
 `ROUND(x, 2)`.
 
 When a formula can't be worked out its cell shows an error code, and a line

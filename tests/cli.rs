@@ -52,6 +52,24 @@ fn reads_standard_input_and_explains_errors() {
     assert_eq!(err, "A2: #VALUE! 'Seeds' is text, not a number\n");
 }
 
+#[test]
+fn rents_in_pounds_add_up_as_money() {
+    let sheet = "Plot,Rent,Paid,Due\n1,£42.00,£21.00,=B2-C2\n2,£21.00,£21.00,=B3-C3\n\
+                 Total,=SUM(B2:B3),=SUM(C2:C3),=SUM(D2:D3)\n";
+    let (out, err, code) = ruled(&["-"], sheet);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert!(
+        out.contains("2 │     1 │ £42.00 │ £21.00 │ £21.00"),
+        "{out}"
+    );
+    assert!(
+        out.contains("4 │ Total │ £63.00 │ £42.00 │ £21.00"),
+        "{out}"
+    );
+    let (out, _, code) = ruled(&["check", "-"], sheet);
+    assert_eq!(code, 0, "{out}");
+}
+
 const RENT_ROLL: &str = "Plot,Tenant,Address,Notes,Due,Paid
 \"1\",Alexandra Featherstonehaugh,14 Orchard Close,Paid by standing order,25,25
 2A,J. Okafor,3 The Rise,,12.5,10
