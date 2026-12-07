@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use crate::csv;
+use crate::date;
 use crate::decimal;
 use crate::formula::{self, CellRef, Expr, Op};
 
@@ -15,6 +16,8 @@ pub enum Content {
     Money(f64),
     /// A percentage, such as `5%`, kept as the fraction it stands for, 0.05.
     Percent(f64),
+    /// A date written as `2026-10-01`, as days since 1970-01-01.
+    Date(i64),
     Text(String),
     Formula {
         source: String,
@@ -30,7 +33,7 @@ impl Content {
     /// label, such as plot `"3"` next to plot `3A`. Quoted formulas are
     /// still worked out, because CSV writers quote formulas containing commas.
     /// Amounts with `£` are money even in quotes, which CSV writers put
-    /// around `£1,234.56`, and the same goes for percentages.
+    /// around `£1,234.56`, and the same goes for percentages and dates.
     pub fn from_field(field: &csv::Field) -> Content {
         let quoted = field.quoted;
         let field = field.text.trim();
@@ -45,6 +48,8 @@ impl Content {
             Content::Money(n)
         } else if let Some(n) = parse_percent(field) {
             Content::Percent(n)
+        } else if let Some(days) = date::parse(field) {
+            Content::Date(days)
         } else if let Some(n) = parse_number(field).filter(|_| !quoted) {
             Content::Number(n)
         } else {
@@ -170,6 +175,8 @@ pub enum Value {
     /// A percentage, kept as a fraction: a `%` cell, money divided by money,
     /// or anything worked out from a percentage.
     Percent(f64),
+    /// A date, as days since 1970-01-01.
+    Date(i64),
     Text(String),
     Error(CellError),
 }
@@ -180,6 +187,9 @@ enum Kind {
     Plain,
     Money,
     Percent,
+    /// Days since 1970-01-01. Formulas work these out on their own, in
+    /// `date_arithmetic` and `numbers`, rather than with `and` or `over`.
+    Date,
 }
 
 impl Kind {
@@ -210,6 +220,46 @@ impl Kind {
 struct Amount {
     n: f64,
     kind: Kind,
+    /// An empty cell, read as 0.
+    blank: bool,
+}
+
+impl Amount {
+    fn new(n: f64, kind: Kind) -> Amount {
+        Amount {
+            n,
+            kind,
+            blank: false,
+        }
+    }
+}
+
+fn value_error(message: &str) -> CellError {
+    error(ErrorKind::Value, message)
+}
+
+/// Dates can be moved by a number of days, and one taken from another gives
+/// the days between them. A blank taken where a date should be gives a
+/// blank, so a payment not made yet isn't 0 days late or a broken cell.
+fn date_arithmetic(op: Op, l: Amount, r: Amount) -> Result<Value, CellError> {
+    let days = |a: Amount| a.kind == Kind::Plain;
+    match (op, l.kind, r.kind) {
+        (Op::Sub, Kind::Date, Kind::Date) => finite(l.n - r.n, Kind::Plain),
+        (Op::Sub, Kind::Date, _) if days(r) => finite(l.n - r.n, Kind::Date),
+        (Op::Sub, _, Kind::Date) if l.blank => Ok(Value::Empty),
+        (Op::Sub, _, Kind::Date) => Err(value_error("a date can only be taken from another date")),
+        (Op::Add, Kind::Date, Kind::Date) => Err(value_error(
+            "two dates can't be added; take one from the other for the days between them",
+        )),
+        (Op::Add, Kind::Date, _) if days(r) => finite(l.n + r.n, Kind::Date),
+        (Op::Add, _, Kind::Date) if days(l) => finite(l.n + r.n, Kind::Date),
+        (Op::Add | Op::Sub, _, _) => Err(value_error(
+            "a date can only be moved by a number of days, not by money or a percentage",
+        )),
+        (Op::Mul | Op::Div | Op::Pow, _, _) => Err(value_error(
+            "dates can only have days added or taken away, or be taken from each other",
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -378,6 +428,7 @@ impl Evaluator<'_> {
             Content::Number(n) => return Value::Number(*n),
             Content::Money(n) => return Value::Money(*n),
             Content::Percent(n) => return Value::Percent(*n),
+            Content::Date(days) => return Value::Date(*days),
             Content::Text(t) => return Value::Text(t.clone()),
             Content::Unreadable(e) => return Value::Error(e.clone()),
             Content::Formula { source, parsed } => (source, parsed),
@@ -396,8 +447,9 @@ impl Evaluator<'_> {
         self.state.insert(cell, State::InProgress);
         let result = match parsed {
             Ok(expr) => self.scalar(expr).map(|v| match v {
-                // A formula pointing at an empty cell shows 0, as in other spreadsheets.
-                Value::Empty => Value::Number(0.0),
+                // A formula pointing at an empty cell shows 0, as in other
+                // spreadsheets. Date arithmetic can give a blank on purpose.
+                Value::Empty if matches!(expr, Expr::Ref(_)) => Value::Number(0.0),
                 v => v,
             }),
             Err(msg) => Err(error(
@@ -432,10 +484,16 @@ impl Evaluator<'_> {
             )),
             Expr::Neg(inner) => {
                 let x = self.number(inner)?;
+                if x.kind == Kind::Date {
+                    return Err(value_error("a date can't be made negative"));
+                }
                 finite(-x.n, x.kind)
             }
             Expr::Binary(op, l, r) => {
                 let (l, r) = (self.number(l)?, self.number(r)?);
+                if l.kind == Kind::Date || r.kind == Kind::Date {
+                    return date_arithmetic(*op, l, r);
+                }
                 let kind = match op {
                     Op::Add | Op::Sub | Op::Mul => l.kind.and(r.kind),
                     Op::Div => l.kind.over(r.kind),
@@ -461,21 +519,13 @@ impl Evaluator<'_> {
     fn number(&mut self, expr: &Expr) -> Result<Amount, CellError> {
         match self.scalar(expr)? {
             Value::Empty => Ok(Amount {
-                n: 0.0,
-                kind: Kind::Plain,
+                blank: true,
+                ..Amount::new(0.0, Kind::Plain)
             }),
-            Value::Number(n) => Ok(Amount {
-                n,
-                kind: Kind::Plain,
-            }),
-            Value::Money(n) => Ok(Amount {
-                n,
-                kind: Kind::Money,
-            }),
-            Value::Percent(n) => Ok(Amount {
-                n,
-                kind: Kind::Percent,
-            }),
+            Value::Number(n) => Ok(Amount::new(n, Kind::Plain)),
+            Value::Money(n) => Ok(Amount::new(n, Kind::Money)),
+            Value::Percent(n) => Ok(Amount::new(n, Kind::Percent)),
+            Value::Date(days) => Ok(Amount::new(days as f64, Kind::Date)),
             Value::Text(t) => Err(error(
                 ErrorKind::Value,
                 format!("'{t}' is text, not a number"),
@@ -486,18 +536,26 @@ impl Evaluator<'_> {
 
     /// The numbers in a function's arguments. Text and empty cells inside
     /// references are skipped, so `SUM(D1:D9)` can include a heading. Also
-    /// gives what they stand for together.
+    /// gives what they stand for together: dates if they're all dates.
     fn numbers(&mut self, args: &[Expr]) -> Result<(Vec<f64>, Kind), CellError> {
         let mut out = Vec::new();
         let mut kind = Kind::Plain;
+        let (mut dates, mut others) = (false, false);
+        let mut add = |x: Amount| {
+            out.push(x.n);
+            if x.kind == Kind::Date {
+                dates = true;
+            } else {
+                others = true;
+                kind = kind.and(x.kind);
+            }
+        };
         for arg in args {
             let (a, b) = match arg {
                 Expr::Range(a, b) => (*a, *b),
                 Expr::Ref(r) => (*r, *r),
                 other => {
-                    let x = self.number(other)?;
-                    out.push(x.n);
-                    kind = kind.and(x.kind);
+                    add(self.number(other)?);
                     continue;
                 }
             };
@@ -513,22 +571,21 @@ impl Evaluator<'_> {
             for row in a.row.min(b.row)..=last_row {
                 for col in a.col.min(b.col)..=last_col {
                     match self.cell(CellRef { col, row }) {
-                        Value::Number(n) => out.push(n),
-                        Value::Money(n) => {
-                            out.push(n);
-                            kind = kind.and(Kind::Money);
-                        }
-                        Value::Percent(n) => {
-                            out.push(n);
-                            kind = kind.and(Kind::Percent);
-                        }
+                        Value::Number(n) => add(Amount::new(n, Kind::Plain)),
+                        Value::Money(n) => add(Amount::new(n, Kind::Money)),
+                        Value::Percent(n) => add(Amount::new(n, Kind::Percent)),
+                        Value::Date(days) => add(Amount::new(days as f64, Kind::Date)),
                         Value::Error(e) => return Err(e),
                         Value::Empty | Value::Text(_) => {}
                     }
                 }
             }
         }
-        Ok((out, kind))
+        match (dates, others) {
+            (true, true) => Err(value_error("dates and numbers can't be mixed here")),
+            (true, false) => Ok((out, Kind::Date)),
+            _ => Ok((out, kind)),
+        }
     }
 
     fn call(&mut self, name: &str, args: &[Expr]) -> Result<Value, CellError> {
@@ -542,10 +599,19 @@ impl Evaluator<'_> {
                 ))
             }
         };
+        let not_dates = |kind: Kind| {
+            if kind == Kind::Date {
+                Err(value_error(&format!(
+                    "{name} can't be used on dates; MIN and MAX give the earliest and latest"
+                )))
+            } else {
+                Ok(kind)
+            }
+        };
         let (n, kind) = match name {
             "SUM" => {
                 let (nums, kind) = self.numbers(args)?;
-                (decimal::sum(&nums), kind)
+                (decimal::sum(&nums), not_dates(kind)?)
             }
             "MIN" | "MAX" => {
                 let (nums, kind) = self.numbers(args)?;
@@ -561,12 +627,12 @@ impl Evaluator<'_> {
                         format!("{name} has no numbers to average"),
                     ));
                 }
-                (decimal::sum(&nums) / nums.len() as f64, kind)
+                (decimal::sum(&nums) / nums.len() as f64, not_dates(kind)?)
             }
             "ABS" => {
                 arity(1..=1, "ABS(number)")?;
                 let x = self.number(&args[0])?;
-                (x.n.abs(), x.kind)
+                (x.n.abs(), not_dates(x.kind)?)
             }
             "ROUND" => {
                 arity(1..=2, "ROUND(number) or ROUND(number, places)")?;
@@ -599,6 +665,16 @@ fn finite(n: f64, kind: Kind) -> Result<Value, CellError> {
         Kind::Plain => Value::Number(n),
         Kind::Money => Value::Money(n),
         Kind::Percent => Value::Percent(n),
+        Kind::Date if n.fract() != 0.0 => {
+            return Err(value_error("a date can only be moved by whole days"))
+        }
+        Kind::Date if !(date::FIRST as f64..=date::LAST as f64).contains(&n) => {
+            return Err(error(
+                ErrorKind::Num,
+                "the date is before 0001-01-01 or after 9999-12-31",
+            ))
+        }
+        Kind::Date => Value::Date(n as i64),
     })
 }
 
@@ -646,7 +722,7 @@ mod tests {
                 num(-3.5),
                 Value::Text("Seeds".into()),
                 Value::Empty,
-                Value::Text("2026-01-10".into()),
+                Value::Date(date::parse("2026-01-10").unwrap()),
                 Value::Text("inf".into()),
             ]
         );
@@ -850,6 +926,92 @@ mod tests {
                 num(40.0),
                 percent(0.055),
                 percent(0.07)
+            ]
+        );
+    }
+
+    #[test]
+    fn dates_give_days_between_and_move_by_days() {
+        let day = |s: &str| Value::Date(date::parse(s).unwrap());
+        let v = eval(
+            "Tenant,Due,Paid,Days late,Reminder\n\
+             A,2026-10-01,2026-10-08,=C2-B2,=B2+28\n\
+             B,2026-10-01,\"2026-09-29\",=C3-B3,=28+C3\n\
+             C,2026-10-01,,=C4-B4,=B4-7\n\
+             ,=MIN(B2:B4),=MAX(C2:C4),=AVERAGE(D2:D4),=COUNT(C2:C4)\n\
+             2028-02-28,=A6+1,=D4+1,=MAX(D2:D4),=ROUND(B2)\n",
+        );
+        assert_eq!(v[1][3..], [num(7.0), day("2026-10-29")]);
+        assert_eq!(v[2][3..], [num(-2.0), day("2026-10-27")]);
+        // C hasn't paid yet.
+        assert_eq!(v[3][3..], [Value::Empty, day("2026-09-24")]);
+        assert_eq!(
+            v[4][1..],
+            [day("2026-10-01"), day("2026-10-08"), num(2.5), num(2.0)]
+        );
+        assert_eq!(
+            v[5][1..],
+            [day("2028-02-29"), num(1.0), num(7.0), day("2026-10-01")]
+        );
+    }
+
+    #[test]
+    fn dates_only_do_what_makes_sense() {
+        let v = eval(
+            "2026-10-01,2026-10-08,7\n\
+             =A1+B1,=A1*2,=A1/2,=-A1,=5-A1,=A1+£5,=A1+5%,=A1+0.5,=A1+1e9\n\
+             =SUM(A1:B1),=AVERAGE(A1:B1),=ABS(A1),=MAX(A1:C1),=MIN(A1,7)\n",
+        );
+        let messages: Vec<(ErrorKind, &str)> = v[1..]
+            .iter()
+            .flatten()
+            .filter_map(|cell| match cell {
+                Value::Error(e) => Some((e.kind, e.message.as_str())),
+                _ => None,
+            })
+            .collect();
+        use ErrorKind::{Num, Value as V};
+        assert_eq!(
+            messages,
+            [
+                (
+                    V,
+                    "two dates can't be added; take one from the other for the days between them"
+                ),
+                (
+                    V,
+                    "dates can only have days added or taken away, or be taken from each other"
+                ),
+                (
+                    V,
+                    "dates can only have days added or taken away, or be taken from each other"
+                ),
+                (V, "a date can't be made negative"),
+                (V, "a date can only be taken from another date"),
+                (
+                    V,
+                    "a date can only be moved by a number of days, not by money or a percentage"
+                ),
+                (
+                    V,
+                    "a date can only be moved by a number of days, not by money or a percentage"
+                ),
+                (V, "a date can only be moved by whole days"),
+                (Num, "the date is before 0001-01-01 or after 9999-12-31"),
+                (
+                    V,
+                    "SUM can't be used on dates; MIN and MAX give the earliest and latest"
+                ),
+                (
+                    V,
+                    "AVERAGE can't be used on dates; MIN and MAX give the earliest and latest"
+                ),
+                (
+                    V,
+                    "ABS can't be used on dates; MIN and MAX give the earliest and latest"
+                ),
+                (V, "dates and numbers can't be mixed here"),
+                (V, "dates and numbers can't be mixed here"),
             ]
         );
     }

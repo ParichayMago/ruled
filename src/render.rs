@@ -1,5 +1,6 @@
 //! Printing worked-out values as a lined-up grid.
 
+use crate::date;
 use crate::decimal;
 use crate::formula::{column_name, CellRef};
 use crate::sheet::{round, Value};
@@ -62,7 +63,12 @@ pub fn format_percent(n: f64) -> String {
 
 enum Shown {
     Text(String),
-    Number { whole: String, fraction: String },
+    /// Lines up on the left like words, but is never shortened.
+    Date(String),
+    Number {
+        whole: String,
+        fraction: String,
+    },
 }
 
 fn width(s: &str) -> usize {
@@ -78,6 +84,7 @@ fn shown(value: &Value) -> Shown {
         Value::Number(n) => shown_number(format_number(*n)),
         Value::Money(n) => shown_number(format_money(*n)),
         Value::Percent(n) => shown_number(format_percent(*n)),
+        Value::Date(days) => Shown::Date(date::format(*days)),
     }
 }
 
@@ -126,11 +133,13 @@ pub fn grid(values: &[Vec<Value>], max_width: Option<usize>) -> String {
     let headers: Vec<String> = (0..cols).map(column_name).collect();
     let mut whole_width = vec![0; cols];
     let mut fraction_width = vec![0; cols];
+    let mut date_width = vec![0; cols];
     let mut col_width: Vec<usize> = headers.iter().map(|h| width(h)).collect();
     for row in &cells {
         for (c, cell) in row.iter().enumerate() {
             match cell {
                 Shown::Text(t) => col_width[c] = col_width[c].max(width(t)),
+                Shown::Date(d) => date_width[c] = date_width[c].max(width(d)),
                 Shown::Number { whole, fraction } => {
                     whole_width[c] = whole_width[c].max(width(whole));
                     fraction_width[c] = fraction_width[c].max(width(fraction));
@@ -138,8 +147,9 @@ pub fn grid(values: &[Vec<Value>], max_width: Option<usize>) -> String {
             }
         }
     }
+    // Numbers and dates are never shortened.
     let number_width: Vec<usize> = (0..cols)
-        .map(|c| whole_width[c] + fraction_width[c])
+        .map(|c| (whole_width[c] + fraction_width[c]).max(date_width[c]))
         .collect();
     for c in 0..cols {
         col_width[c] = col_width[c].max(number_width[c]);
@@ -201,6 +211,7 @@ pub fn grid(values: &[Vec<Value>], max_width: Option<usize>) -> String {
                 .map(|&c| match row.get(c) {
                     None => String::new(),
                     Some(Shown::Text(t)) => truncate(t, col_width[c]),
+                    Some(Shown::Date(d)) => d.clone(),
                     Some(Shown::Number { whole, fraction }) => {
                         let number = format!(
                             "{whole:>a$}{fraction:<b$}",
@@ -388,7 +399,7 @@ mod tests {
             .iter()
             .map(|v| match shown(v) {
                 Shown::Number { whole, fraction } => whole + &fraction,
-                Shown::Text(t) => t,
+                Shown::Text(t) | Shown::Date(t) => t,
             })
             .collect();
         assert_eq!(shown, ["0.4983207389", "49.8%"]);

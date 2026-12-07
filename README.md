@@ -80,7 +80,9 @@ columns are lettered A, B, C…, so the cell in column D of line 2 is `D2`.
   quotes because of the comma. Money is shown in pounds and pence, `£42.00`.
 - **Percentages**: `5%`, `2.25%`, `-10%`. A percentage stands for its
   fraction, so `5%` is 0.05 and `=B2*5%` is 5% of B2.
-- **Words**: anything else, such as `Seed potatoes` or `2026-01-10`. Put double
+- **Dates**: year, month and day, `2026-10-01`. Other ways of writing a date,
+  such as `01/10/2026`, are words.
+- **Words**: anything else, such as `Seed potatoes`. Put double
   quotes around words that contain a comma: `"Compost, 2 tonnes"`.
 - **Labels that look like numbers**: put them in double quotes. In a plot
   column with `"1"`, `2A`, `2B`, `"3"`, every plot is a label and lines up on
@@ -115,6 +117,14 @@ over a rate of `5%` shows `6%`, but money comes first: `=£200*5%` shows
 share of plain numbers as a percentage, multiply it by `100%`:
 `=B2/B9*100%`. Percentages with up to two decimal places are shown in full,
 such as `2.25%`; others are rounded to one place, such as `49.8%`.
+
+One date taken from another gives the days between them, so with the due
+date in B2 and the day paid in C2, `=C2-B2` is the days late (negative if
+early). Adding or taking away days gives a date: `=B2+28` is 28 days after
+B2. `MIN` and `MAX` give the earliest and latest date, and `COUNT` counts
+dates. If the paid cell is still blank, `=C2-B2` is blank too, rather than a
+large negative number. Anything else with a date, such as adding two dates,
+adding money to one or `SUM` of dates, gives `#VALUE!`.
 
 Adding, subtracting and multiplying are exact in decimal, as on paper, so
 pounds and pence add up to the penny however long the column is, for totals

@@ -87,6 +87,27 @@ fn budget_shares_and_rates_show_as_percentages() {
     }
 }
 
+#[test]
+fn days_late_and_reminder_dates() {
+    let sheet = "Tenant,Due,Paid,Days late,Reminder\n\
+                 A. Okafor,2026-10-01,2026-10-08,=C2-B2,=B2+28\n\
+                 J. Singh,2026-10-01,2026-09-29,=C3-B3,=B3+28\n\
+                 M. Byrne,2026-10-01,,=C4-B4,=B4+28\n\
+                 Latest,,=MAX(C2:C4),=MAX(D2:D4)\n";
+    let (out, err, code) = ruled(&["-"], sheet);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    for line in [
+        "2 │ A. Okafor │ 2026-10-01 │ 2026-10-08 │         7 │ 2026-10-29",
+        "3 │ J. Singh  │ 2026-10-01 │ 2026-09-29 │        -2 │ 2026-10-29",
+        "4 │ M. Byrne  │ 2026-10-01 │            │           │ 2026-10-29",
+        "5 │ Latest    │            │ 2026-10-08 │         7",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+    let (out, _, code) = ruled(&["check", "-"], sheet);
+    assert_eq!(code, 0, "{out}");
+}
+
 const RENT_ROLL: &str = "Plot,Tenant,Address,Notes,Due,Paid
 \"1\",Alexandra Featherstonehaugh,14 Orchard Close,Paid by standing order,25,25
 2A,J. Okafor,3 The Rise,,12.5,10
