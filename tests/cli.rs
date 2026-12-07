@@ -550,3 +550,80 @@ fn fill_from_standard_input_says_what_it_replaced() {
         "{err}"
     );
 }
+
+#[test]
+fn delete_takes_a_row_out_of_the_file_and_closes_up_the_formulas() {
+    let dir = std::env::temp_dir().join(format!("ruled-test-{}-delete", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rents.csv");
+    let path_str = path.to_str().unwrap().to_string();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ruled"))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+            out.status.code().unwrap(),
+            std::fs::read_to_string(&path).unwrap(),
+        )
+    };
+
+    // Row 5 is used by the cell under the totals, so nothing changes.
+    let used = format!("{RENTS}Last,=D5\n");
+    std::fs::write(&path, &used).unwrap();
+    let (out, err, code, after) = run(&["delete", &path_str, "5"]);
+    assert_eq!((code, out.as_str(), after.as_str()), (1, "", used.as_str()));
+    assert_eq!(
+        err,
+        format!(
+            "ruled: can't take out row 5 of {path_str}: 1 cell uses it:\n  \
+             B7: =D5 uses D5\n\
+             Change that formula so it doesn't use row 5, then take the row out.\n"
+        )
+    );
+
+    std::fs::write(&path, RENTS).unwrap();
+    let (out, err, code, after) = run(&["delete", &path_str, "4"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(
+        out,
+        format!(
+            "Took out row 4 of {path_str}; 4 formulas changed to follow. It held:\n  \
+             \"3\",£42.00,£42.00,=B4-C4\n"
+        )
+    );
+    assert_eq!(
+        after,
+        "Plot,Rent,Paid,Due\n\
+         \"1\",£42.00,£42.00,=B2-C2\n\
+         \"2\",£42.00,£20.00,=B3-C3\n\
+         \"4\",£21.00,,=B4-C4\n\
+         Total,=SUM(B2:B4),=SUM(C2:C4),=SUM(D2:D4)\n"
+    );
+}
+
+#[test]
+fn delete_from_standard_input_and_bad_rows() {
+    let (out, err, code) = ruled(&["delete", "-", "1"], "Due\n5\n=A2\n");
+    assert_eq!((code, out.as_str()), (0, "5\n=A1\n"));
+    assert_eq!(
+        err,
+        "Took out row 1 of the sheet; 1 formula changed to follow. It held:\n  Due\n"
+    );
+    let (_, err, code) = ruled(&["delete", "-", "x"], "");
+    assert_eq!(code, 2);
+    assert!(
+        err.starts_with("ruled: the row to take out must be a number from 1, not 'x'"),
+        "{err}"
+    );
+    let (_, err, code) = ruled(&["delete", "-", "4"], "a\nb\n");
+    assert_eq!(code, 1);
+    assert_eq!(
+        err,
+        "ruled: can't take out row 4 of the sheet: there's no row 4; the sheet has 2 rows\n"
+    );
+}

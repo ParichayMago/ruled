@@ -130,6 +130,43 @@ formula in the way is replaced, and the message says how many were. As with
 `insert`, nothing else in the file changes, and `ruled fill - 6` reads the
 sheet from standard input and writes the new one to standard output.
 
+## Taking a row out
+
+`ruled delete` takes a row out of a sheet's file and closes up the formulas
+around the gap. If plot 6B on row 4 has been merged into 6A:
+
+```
+$ ruled delete rents.csv 4
+Took out row 4 of rents.csv; 6 formulas changed to follow. It held:
+  6B,Cat,£21.00,,=C4-D4,"=IF(E4>0,""owes"",""paid"")"
+```
+
+The rows below move up one, and every formula keeps using the same cells,
+so `=C5-D5` on the old row 5 becomes `=C4-D4`. A range across the row
+shrinks, so the totals `=SUM(C2:C5)` become `=SUM(C2:C4)`, including when
+the row is the first or last in the range. It shows what the row held, so
+you can check it was the right one; the rest of the file is kept as it was
+written.
+
+If any other cell uses a cell in the row, or a range inside it, it would
+have nothing left to use. Then the command lists those cells and changes
+nothing:
+
+```
+$ ruled delete rents.csv 4
+ruled: can't take out row 4 of rents.csv: 1 cell uses it:
+  C8: =C4 uses C4
+Change that formula so it doesn't use row 4, then take the row out.
+```
+
+A running balance does this too, because each row uses the balance on the
+row above. Change those formulas first, for example so the row below uses
+the balance above the one going, then take the row out. A total that only
+adds up a range across the row doesn't count, since it just shrinks.
+
+`ruled delete - 4` reads the sheet from standard input and writes the new
+one to standard output.
+
 ## Building
 
 ```

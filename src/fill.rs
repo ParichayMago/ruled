@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn filling_after_inserting_gives_the_new_row_its_formulas() {
-        let inserted = crate::insert::insert_row(RENTS, 3).unwrap().text;
+        let inserted = crate::rows::insert_row(RENTS, 3).unwrap().text;
         let filled = fill_in(&inserted, &["4"]).unwrap();
         assert_eq!(
             line(&filled, 4),

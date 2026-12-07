@@ -4,8 +4,8 @@ mod date;
 mod decimal;
 mod fill;
 mod formula;
-mod insert;
 mod render;
+mod rows;
 mod sheet;
 
 use std::io::{self, Read, Write};
@@ -21,6 +21,7 @@ Usage: ruled [--width N] [--today DATE] FILE.csv
        ruled check [FILE.csv...]    list broken cells in each sheet
        ruled insert FILE.csv ROW    add a blank row, moving formulas to follow
        ruled fill FILE.csv CELLS... copy formulas down from the cells above
+       ruled delete FILE.csv ROW    take out a row, closing up the formulas
 
 ruled check works out each sheet without printing it, lists every cell
 whose formula went wrong, and exits with status 1 if there are any (or a
@@ -41,6 +42,13 @@ is: =B5/B$12 becomes =B6/B$12. ruled fill rents.csv F6:F20 fills down a
 stretch of a column, and ruled fill rents.csv 6 copies every formula in
 row 5 into row 6. Only blank cells and formulas are filled, so figures
 you've typed are never written over. - works as it does for insert.
+
+ruled delete rents.csv 7 takes out row 7, moving the rows below it up one
+and their formulas with them, so =B8-C8 becomes =B7-C7 and =SUM(D2:D9)
+shrinks to =SUM(D2:D8). If another cell uses a cell in row 7, such as a
+running balance that uses the row above, it lists those cells and changes
+nothing, so you can fix them first. It shows what the row held, so you
+can check it was the right one. - works as it does for insert.
 
 In a terminal the grid fits the window: long words are shortened with …,
 and if that isn't enough the columns are printed in parts, one under
@@ -76,6 +84,8 @@ enum Parsed {
     Check(Vec<String>),
     /// A sheet and the row to put in, counted from zero.
     Insert(String, usize),
+    /// A sheet and the row to take out, counted from zero.
+    Delete(String, usize),
     /// A sheet and the cells to fill from the cells above them.
     Fill(String, Vec<fill::Target>),
     Help,
@@ -97,7 +107,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
         return Ok(Parsed::Check(paths));
     }
     let command = args.peek().cloned();
-    if matches!(command.as_deref(), Some("insert" | "fill")) {
+    if matches!(command.as_deref(), Some("insert" | "fill" | "delete")) {
         args.next();
         let mut plain = Vec::new();
         for arg in args {
@@ -126,13 +136,21 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                 .collect::<Result<_, _>>()?;
             return Ok(Parsed::Fill(path, targets));
         }
+        let (name, doing) = match command.as_deref() {
+            Some("insert") => ("insert", "insert"),
+            _ => ("delete", "take out"),
+        };
         let [path, row] = <[String; 2]>::try_from(plain).map_err(|_| {
-            "insert needs a sheet and a row number, such as: ruled insert rents.csv 5"
+            format!("{name} needs a sheet and a row number, such as: ruled {name} rents.csv 5")
         })?;
         let row = row.parse::<usize>().ok().filter(|&n| n > 0).ok_or(format!(
-            "the row to insert must be a number from 1, not '{row}'"
+            "the row to {doing} must be a number from 1, not '{row}'"
         ))?;
-        return Ok(Parsed::Insert(path, row - 1));
+        return Ok(if name == "insert" {
+            Parsed::Insert(path, row - 1)
+        } else {
+            Parsed::Delete(path, row - 1)
+        });
     }
     let mut path = None;
     let mut width = None;
@@ -303,7 +321,7 @@ fn edit_sheet(
 
 fn insert(path: &str, row: usize) -> ExitCode {
     edit_sheet(path, |text, name| {
-        let inserted = insert::insert_row(text, row)
+        let inserted = rows::insert_row(text, row)
             .map_err(|message| format!("can't insert a row in {name}: {message}"))?;
         let mut report = format!(
             "Added a blank row {} to {}; {} changed to follow.\n",
@@ -318,6 +336,26 @@ fn insert(path: &str, row: usize) -> ExitCode {
             }
         }
         Ok((inserted.text, report))
+    })
+}
+
+fn delete(path: &str, row: usize) -> ExitCode {
+    edit_sheet(path, |text, name| {
+        let deleted = rows::delete_row(text, row)
+            .map_err(|message| format!("can't take out row {} of {name}: {message}", row + 1))?;
+        let mut report = format!(
+            "Took out row {} of {name}; {} changed to follow. It held:\n  {}\n",
+            row + 1,
+            count(deleted.changed, "formula", "formulas"),
+            deleted.removed,
+        );
+        if !deleted.notes.is_empty() {
+            report.push_str("Worth a look:\n");
+            for note in &deleted.notes {
+                report.push_str(&format!("  {note}\n"));
+            }
+        }
+        Ok((deleted.text, report))
     })
 }
 
@@ -387,6 +425,7 @@ fn main() -> ExitCode {
         Ok(Parsed::Check(paths)) => return check(paths),
         Ok(Parsed::Insert(path, row)) => return insert(&path, row),
         Ok(Parsed::Fill(path, targets)) => return fill(&path, &targets),
+        Ok(Parsed::Delete(path, row)) => return delete(&path, row),
         Ok(Parsed::Help) => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
