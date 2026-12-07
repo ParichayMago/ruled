@@ -70,6 +70,23 @@ fn rents_in_pounds_add_up_as_money() {
     assert_eq!(code, 0, "{out}");
 }
 
+#[test]
+fn budget_shares_and_rates_show_as_percentages() {
+    let sheet =
+        "Line,Quarter,Share\nRent,£168.00,=B2/B$5\nSeeds,£30.50,=B3/B$5\nTools,£38.20,=B4/B$5\n\
+                 Total,=SUM(B2:B4),=SUM(C2:C4)\nVAT,20%,=B5*B6\n";
+    let (out, err, code) = ruled(&["-"], sheet);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+    for line in [
+        "2 │ Rent  │ £168.00 │  71%",
+        "3 │ Seeds │  £30.50 │  12.9%",
+        "5 │ Total │ £236.70 │ 100%",
+        "6 │ VAT   │   20%   │ £47.34",
+    ] {
+        assert!(out.contains(line), "{line}\n{out}");
+    }
+}
+
 const RENT_ROLL: &str = "Plot,Tenant,Address,Notes,Due,Paid
 \"1\",Alexandra Featherstonehaugh,14 Orchard Close,Paid by standing order,25,25
 2A,J. Okafor,3 The Rise,,12.5,10

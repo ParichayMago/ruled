@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use crate::decimal;
+
 /// A cell position, counted from zero. `A1` is column 0, row 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CellRef {
@@ -71,6 +73,8 @@ pub enum Expr {
     Number(f64),
     /// An amount written with `£`, such as `£5.50`.
     Money(f64),
+    /// A percentage written with `%`, as the fraction it stands for: `5%` is 0.05.
+    Percent(f64),
     Ref(CellRef),
     Range(CellRef, CellRef),
     Neg(Box<Expr>),
@@ -82,6 +86,7 @@ pub enum Expr {
 enum Token {
     Number(f64),
     Money(f64),
+    Percent(f64),
     Word(String),
     LParen,
     RParen,
@@ -126,10 +131,15 @@ fn tokenize(src: &str) -> Result<Vec<Token>, String> {
             let n = text
                 .parse()
                 .map_err(|_| format!("'{text}' is not a number"))?;
-            tokens.push(if money {
-                Token::Money(n)
-            } else {
-                Token::Number(n)
+            let percent = chars.get(i) == Some(&'%');
+            tokens.push(match (money, percent) {
+                (false, false) => Token::Number(n),
+                (true, false) => Token::Money(n),
+                (false, true) => {
+                    i += 1;
+                    Token::Percent(decimal::mul(n, 0.01))
+                }
+                (true, true) => return Err(format!("'£{text}%' can't be money and a percentage")),
             });
         } else if c.is_ascii_alphabetic() || c == '$' || c == '_' {
             let start = i;
@@ -176,6 +186,7 @@ fn describe(t: &Token) -> String {
     match t {
         Token::Number(n) => format!("number {n}"),
         Token::Money(n) => format!("amount £{n}"),
+        Token::Percent(n) => format!("percentage {}%", decimal::mul(*n, 100.0)),
         Token::Word(w) => format!("'{w}'"),
         Token::LParen => "'('".into(),
         Token::RParen => "')'".into(),
@@ -256,6 +267,7 @@ impl Parser {
         match self.next() {
             Some(Token::Number(n)) => Ok(Expr::Number(n)),
             Some(Token::Money(n)) => Ok(Expr::Money(n)),
+            Some(Token::Percent(n)) => Ok(Expr::Percent(n)),
             Some(Token::LParen) => {
                 let inner = self.sum()?;
                 match self.next() {
@@ -374,6 +386,22 @@ mod tests {
         assert_eq!(parse("-£2").unwrap(), Expr::Neg(Box::new(Expr::Money(2.0))));
         assert!(parse("£").unwrap_err().contains("needs an amount"));
         assert!(parse("£A1").is_err());
+    }
+
+    #[test]
+    fn percentages() {
+        assert_eq!(
+            parse("B2*5%").unwrap(),
+            Expr::Binary(
+                Op::Mul,
+                Box::new(Expr::Ref(r("B2"))),
+                Box::new(Expr::Percent(0.05))
+            )
+        );
+        assert_eq!(parse("2.25%").unwrap(), Expr::Percent(0.0225));
+        assert!(parse("£5%").is_err());
+        assert!(parse("B2%").is_err());
+        assert!(parse("5%%").is_err());
     }
 
     #[test]

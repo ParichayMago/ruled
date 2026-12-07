@@ -13,6 +13,8 @@ pub enum Content {
     Number(f64),
     /// An amount written with `£`, such as `£42.00`.
     Money(f64),
+    /// A percentage, such as `5%`, kept as the fraction it stands for, 0.05.
+    Percent(f64),
     Text(String),
     Formula {
         source: String,
@@ -28,7 +30,7 @@ impl Content {
     /// label, such as plot `"3"` next to plot `3A`. Quoted formulas are
     /// still worked out, because CSV writers quote formulas containing commas.
     /// Amounts with `£` are money even in quotes, which CSV writers put
-    /// around `£1,234.56`.
+    /// around `£1,234.56`, and the same goes for percentages.
     pub fn from_field(field: &csv::Field) -> Content {
         let quoted = field.quoted;
         let field = field.text.trim();
@@ -41,6 +43,8 @@ impl Content {
             }
         } else if let Some(n) = parse_money(field) {
             Content::Money(n)
+        } else if let Some(n) = parse_percent(field) {
+            Content::Percent(n)
         } else if let Some(n) = parse_number(field).filter(|_| !quoted) {
             Content::Number(n)
         } else {
@@ -101,6 +105,13 @@ fn parse_money(s: &str) -> Option<f64> {
     Some(if minus { -n } else { n }).filter(|n| n.is_finite())
 }
 
+/// Accepts percentages such as `5%`, `-2.25%` or `100%`, giving 0.05,
+/// -0.0225 or 1.
+fn parse_percent(s: &str) -> Option<f64> {
+    let n = parse_number(s.strip_suffix('%')?)?;
+    Some(decimal::mul(n, 0.01))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     /// The formula couldn't be read.
@@ -156,15 +167,49 @@ pub enum Value {
     Number(f64),
     /// An amount of money: a `£` cell or anything worked out from one.
     Money(f64),
+    /// A percentage, kept as a fraction: a `%` cell, money divided by money,
+    /// or anything worked out from a percentage.
+    Percent(f64),
     Text(String),
     Error(CellError),
 }
 
-/// A number, and whether it's an amount of money.
+/// What a number stands for, which decides how it's shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    Money,
+    Percent,
+}
+
+impl Kind {
+    /// Adding, multiplying or collecting numbers: money wins, so 5% of £200
+    /// is money, then percentages.
+    fn and(self, other: Kind) -> Kind {
+        match (self, other) {
+            (Kind::Money, _) | (_, Kind::Money) => Kind::Money,
+            (Kind::Percent, _) | (_, Kind::Percent) => Kind::Percent,
+            _ => Kind::Plain,
+        }
+    }
+
+    /// Dividing: money by money is a share of it, shown as a percentage, and
+    /// one percentage over another is a plain ratio.
+    fn over(self, divisor: Kind) -> Kind {
+        match (self, divisor) {
+            (Kind::Money, Kind::Money) => Kind::Percent,
+            (Kind::Money, _) => Kind::Money,
+            (Kind::Percent, Kind::Plain) => Kind::Percent,
+            _ => Kind::Plain,
+        }
+    }
+}
+
+/// A number and what it stands for.
 #[derive(Debug, Clone, Copy)]
 struct Amount {
     n: f64,
-    money: bool,
+    kind: Kind,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -254,7 +299,7 @@ impl Sheet {
     /// The formula cells that `expr` reads.
     fn dependencies(&self, expr: &Expr, out: &mut Vec<CellRef>) {
         match expr {
-            Expr::Number(_) | Expr::Money(_) => {}
+            Expr::Number(_) | Expr::Money(_) | Expr::Percent(_) => {}
             Expr::Ref(r) => self.formula_cells_in(*r, *r, out),
             Expr::Range(a, b) => self.formula_cells_in(*a, *b, out),
             Expr::Neg(e) => self.dependencies(e, out),
@@ -332,6 +377,7 @@ impl Evaluator<'_> {
             Content::Empty => return Value::Empty,
             Content::Number(n) => return Value::Number(*n),
             Content::Money(n) => return Value::Money(*n),
+            Content::Percent(n) => return Value::Percent(*n),
             Content::Text(t) => return Value::Text(t.clone()),
             Content::Unreadable(e) => return Value::Error(e.clone()),
             Content::Formula { source, parsed } => (source, parsed),
@@ -375,6 +421,7 @@ impl Evaluator<'_> {
         match expr {
             Expr::Number(n) => Ok(Value::Number(*n)),
             Expr::Money(n) => Ok(Value::Money(*n)),
+            Expr::Percent(n) => Ok(Value::Percent(*n)),
             Expr::Ref(r) => match self.cell(*r) {
                 Value::Error(e) => Err(e),
                 v => Ok(v),
@@ -385,15 +432,14 @@ impl Evaluator<'_> {
             )),
             Expr::Neg(inner) => {
                 let x = self.number(inner)?;
-                finite(-x.n, x.money)
+                finite(-x.n, x.kind)
             }
             Expr::Binary(op, l, r) => {
                 let (l, r) = (self.number(l)?, self.number(r)?);
-                // Money divided by money is a share of it, such as 0.25, not money.
-                let money = match op {
-                    Op::Add | Op::Sub | Op::Mul => l.money || r.money,
-                    Op::Div => l.money && !r.money,
-                    Op::Pow => l.money,
+                let kind = match op {
+                    Op::Add | Op::Sub | Op::Mul => l.kind.and(r.kind),
+                    Op::Div => l.kind.over(r.kind),
+                    Op::Pow => l.kind,
                 };
                 let (l, r) = (l.n, r.n);
                 let n = match op {
@@ -406,7 +452,7 @@ impl Evaluator<'_> {
                     Op::Div => l / r,
                     Op::Pow => l.powf(r),
                 };
-                finite(n, money)
+                finite(n, kind)
             }
             Expr::Call(name, args) => self.call(name, args),
         }
@@ -416,10 +462,20 @@ impl Evaluator<'_> {
         match self.scalar(expr)? {
             Value::Empty => Ok(Amount {
                 n: 0.0,
-                money: false,
+                kind: Kind::Plain,
             }),
-            Value::Number(n) => Ok(Amount { n, money: false }),
-            Value::Money(n) => Ok(Amount { n, money: true }),
+            Value::Number(n) => Ok(Amount {
+                n,
+                kind: Kind::Plain,
+            }),
+            Value::Money(n) => Ok(Amount {
+                n,
+                kind: Kind::Money,
+            }),
+            Value::Percent(n) => Ok(Amount {
+                n,
+                kind: Kind::Percent,
+            }),
             Value::Text(t) => Err(error(
                 ErrorKind::Value,
                 format!("'{t}' is text, not a number"),
@@ -430,10 +486,10 @@ impl Evaluator<'_> {
 
     /// The numbers in a function's arguments. Text and empty cells inside
     /// references are skipped, so `SUM(D1:D9)` can include a heading. Also
-    /// says whether any of them is money.
-    fn numbers(&mut self, args: &[Expr]) -> Result<(Vec<f64>, bool), CellError> {
+    /// gives what they stand for together.
+    fn numbers(&mut self, args: &[Expr]) -> Result<(Vec<f64>, Kind), CellError> {
         let mut out = Vec::new();
-        let mut money = false;
+        let mut kind = Kind::Plain;
         for arg in args {
             let (a, b) = match arg {
                 Expr::Range(a, b) => (*a, *b),
@@ -441,7 +497,7 @@ impl Evaluator<'_> {
                 other => {
                     let x = self.number(other)?;
                     out.push(x.n);
-                    money |= x.money;
+                    kind = kind.and(x.kind);
                     continue;
                 }
             };
@@ -460,7 +516,11 @@ impl Evaluator<'_> {
                         Value::Number(n) => out.push(n),
                         Value::Money(n) => {
                             out.push(n);
-                            money = true;
+                            kind = kind.and(Kind::Money);
+                        }
+                        Value::Percent(n) => {
+                            out.push(n);
+                            kind = kind.and(Kind::Percent);
                         }
                         Value::Error(e) => return Err(e),
                         Value::Empty | Value::Text(_) => {}
@@ -468,7 +528,7 @@ impl Evaluator<'_> {
                 }
             }
         }
-        Ok((out, money))
+        Ok((out, kind))
     }
 
     fn call(&mut self, name: &str, args: &[Expr]) -> Result<Value, CellError> {
@@ -482,31 +542,31 @@ impl Evaluator<'_> {
                 ))
             }
         };
-        let (n, money) = match name {
+        let (n, kind) = match name {
             "SUM" => {
-                let (nums, money) = self.numbers(args)?;
-                (decimal::sum(&nums), money)
+                let (nums, kind) = self.numbers(args)?;
+                (decimal::sum(&nums), kind)
             }
             "MIN" | "MAX" => {
-                let (nums, money) = self.numbers(args)?;
+                let (nums, kind) = self.numbers(args)?;
                 let pick = if name == "MIN" { f64::min } else { f64::max };
-                (nums.into_iter().reduce(pick).unwrap_or(0.0), money)
+                (nums.into_iter().reduce(pick).unwrap_or(0.0), kind)
             }
-            "COUNT" => (self.numbers(args)?.0.len() as f64, false),
+            "COUNT" => (self.numbers(args)?.0.len() as f64, Kind::Plain),
             "AVERAGE" | "AVG" => {
-                let (nums, money) = self.numbers(args)?;
+                let (nums, kind) = self.numbers(args)?;
                 if nums.is_empty() {
                     return Err(error(
                         ErrorKind::DivZero,
                         format!("{name} has no numbers to average"),
                     ));
                 }
-                (decimal::sum(&nums) / nums.len() as f64, money)
+                (decimal::sum(&nums) / nums.len() as f64, kind)
             }
             "ABS" => {
                 arity(1..=1, "ABS(number)")?;
                 let x = self.number(&args[0])?;
-                (x.n.abs(), x.money)
+                (x.n.abs(), x.kind)
             }
             "ROUND" => {
                 arity(1..=2, "ROUND(number) or ROUND(number, places)")?;
@@ -515,7 +575,7 @@ impl Evaluator<'_> {
                     Some(p) => self.number(p)?.n.trunc(),
                     None => 0.0,
                 };
-                (round(x.n, places), x.money)
+                (round(x.n, places), x.kind)
             }
             _ => {
                 return Err(error(
@@ -524,21 +584,22 @@ impl Evaluator<'_> {
                 ))
             }
         };
-        finite(n, money)
+        finite(n, kind)
     }
 }
 
-fn finite(n: f64, money: bool) -> Result<Value, CellError> {
+fn finite(n: f64, kind: Kind) -> Result<Value, CellError> {
     if !n.is_finite() {
-        Err(error(
+        return Err(error(
             ErrorKind::Num,
             "the result is too large or not a real number",
-        ))
-    } else if money {
-        Ok(Value::Money(n))
-    } else {
-        Ok(Value::Number(n))
+        ));
     }
+    Ok(match kind {
+        Kind::Plain => Value::Number(n),
+        Kind::Money => Value::Money(n),
+        Kind::Percent => Value::Percent(n),
+    })
 }
 
 /// Rounds half away from zero. The scaled value is first snapped to nine
@@ -706,7 +767,7 @@ mod tests {
             vec![
                 money(84.0),
                 money(10.5),
-                num(2.0),
+                Value::Percent(2.0),
                 money(1764.0),
                 money(-42.0),
                 money(-40.0)
@@ -732,6 +793,63 @@ mod tests {
                 num(3.0),
                 num(0.0),
                 money(0.0)
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_percentages() {
+        let v = eval("5%,2.25%,-12.5%,100%,\"7%\",0.5%,%,5 %,5%%,£5%,1e3x%\n");
+        let percent = Value::Percent;
+        let text = |t: &str| Value::Text(t.into());
+        assert_eq!(
+            v[0],
+            vec![
+                percent(0.05),
+                percent(0.0225),
+                percent(-0.125),
+                percent(1.0),
+                percent(0.07),
+                percent(0.005),
+                text("%"),
+                text("5 %"),
+                text("5%%"),
+                text("£5%"),
+                text("1e3x%"),
+            ]
+        );
+    }
+
+    #[test]
+    fn percentages_of_money_and_shares_of_money() {
+        let (money, percent) = (Value::Money, Value::Percent);
+        let v = eval(
+            "Line,Quarter,Share\nRent,£168.00,=B2/B$4\nSeeds,£30.50,=B3/B4\nTotal,=SUM(B2:B3),=SUM(C2:C3)\n\
+             5%,=B4*A5,=A5*B4,=B4+B4*A5,=B4/A5,=A5*2\n\
+             =A5+1%,=A5/A5,=A5/2,=2/A5,=AVERAGE(A5:A6),=A5*0+7%\n",
+        );
+        assert_eq!(v[3][1], money(198.5));
+        assert_eq!(v[3][2], percent(1.0));
+        assert_eq!(
+            v[4],
+            vec![
+                percent(0.05),
+                money(9.925),
+                money(9.925),
+                money(208.425),
+                money(3970.0),
+                percent(0.1)
+            ]
+        );
+        assert_eq!(
+            v[5],
+            vec![
+                percent(0.06),
+                num(1.0),
+                percent(0.025),
+                num(40.0),
+                percent(0.055),
+                percent(0.07)
             ]
         );
     }

@@ -78,6 +78,8 @@ columns are lettered A, B, C…, so the cell in column D of line 2 is `D2`.
 - **Numbers**: `240`, `38.50`, `-12`, `1e3`.
 - **Money**: `£42.00`, `£42`, `-£5.50`. Write thousands as `"£1,234.56"`, in
   quotes because of the comma. Money is shown in pounds and pence, `£42.00`.
+- **Percentages**: `5%`, `2.25%`, `-10%`. A percentage stands for its
+  fraction, so `5%` is 0.05 and `=B2*5%` is 5% of B2.
 - **Words**: anything else, such as `Seed potatoes` or `2026-01-10`. Put double
   quotes around words that contain a comma: `"Compost, 2 tonnes"`.
 - **Labels that look like numbers**: put them in double quotes. In a plot
@@ -104,8 +106,15 @@ range, so a range can include a heading. Elsewhere, a blank cell counts as 0.
 
 Anything worked out from money is money too, so `=SUM(B2:B7)` over rents of
 `£42.00` and `£11.50` shows `£53.50`. Formulas can write money as well:
-`=B2-£5`. Two things aren't money: money divided by money, which is a share
-such as `0.25`, and `COUNT`.
+`=B2-£5`. Two things aren't money: `COUNT`, and money divided by money,
+which is a share of it and shows as a percentage, so `=B2/B9` shows `49.8%`.
+
+Anything else worked out from a percentage is a percentage too, so `=B2+1%`
+over a rate of `5%` shows `6%`, but money comes first: `=£200*5%` shows
+`£10.00`. One percentage divided by another is a plain number. To show a
+share of plain numbers as a percentage, multiply it by `100%`:
+`=B2/B9*100%`. Percentages with up to two decimal places are shown in full,
+such as `2.25%`; others are rounded to one place, such as `49.8%`.
 
 Adding, subtracting and multiplying are exact in decimal, as on paper, so
 pounds and pence add up to the penny however long the column is, for totals

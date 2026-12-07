@@ -1,5 +1,6 @@
 //! Printing worked-out values as a lined-up grid.
 
+use crate::decimal;
 use crate::formula::{column_name, CellRef};
 use crate::sheet::{round, Value};
 
@@ -45,6 +46,20 @@ pub fn format_money(n: f64) -> String {
     }
 }
 
+/// Shows a fraction as a percentage: 0.4983124212 as 49.8%. Percentages
+/// with up to two decimal places, such as a rate of 2.25%, are shown in full;
+/// others are rounded to one place.
+pub fn format_percent(n: f64) -> String {
+    let percent = decimal::mul(n, 100.0);
+    let s = format_number(percent);
+    let places = s.split_once('.').map_or(0, |(_, fraction)| fraction.len());
+    if places <= 2 {
+        format!("{s}%")
+    } else {
+        format!("{}%", format_number(round(percent, 1.0)))
+    }
+}
+
 enum Shown {
     Text(String),
     Number { whole: String, fraction: String },
@@ -62,11 +77,14 @@ fn shown(value: &Value) -> Shown {
         Value::Error(e) => Shown::Text(e.kind.code().into()),
         Value::Number(n) => shown_number(format_number(*n)),
         Value::Money(n) => shown_number(format_money(*n)),
+        Value::Percent(n) => shown_number(format_percent(*n)),
     }
 }
 
+/// Splits at the decimal point, or where it would be, so `5%` lines up with
+/// `49.8%`.
 fn shown_number(s: String) -> Shown {
-    let split = s.find('.').unwrap_or(s.len());
+    let split = s.find('.').unwrap_or(s.trim_end_matches('%').len());
     Shown::Number {
         whole: s[..split].into(),
         fraction: s[split..].into(),
@@ -327,6 +345,53 @@ mod tests {
         assert_eq!(format_money(-0.001), "£0.00");
         assert_eq!(format_money(9_999_999_999_999.99), "£9999999999999.99");
         assert_eq!(format_money(1e15), "£1000000000000000.00");
+    }
+
+    #[test]
+    fn percent_formatting() {
+        assert_eq!(format_percent(0.4983124212), "49.8%");
+        assert_eq!(format_percent(0.05), "5%");
+        assert_eq!(format_percent(0.0225), "2.25%");
+        assert_eq!(format_percent(0.125), "12.5%");
+        assert_eq!(format_percent(1.0 / 3.0), "33.3%");
+        assert_eq!(format_percent(0.12049), "12%");
+        assert_eq!(format_percent(0.99999), "100%");
+        assert_eq!(format_percent(-0.0001234), "0%");
+        assert_eq!(format_percent(-0.07), "-7%");
+        assert_eq!(format_percent(2.0), "200%");
+    }
+
+    #[test]
+    fn shares_line_up_on_the_decimal_point() {
+        let values = Sheet::from_csv(
+            "Line,Quarter,Share\nRent,£168.00,=B2/B4\nSeeds,£30.50,=B3/B4\nTotal,=SUM(B2:B3),=B4/B4\nRate,5%,=B4*B5\n",
+        )
+        .evaluate();
+        let expected = [
+            "  │ A     │ B       │ C",
+            "──┼───────┼─────────┼───────",
+            "1 │ Line  │ Quarter │ Share",
+            "2 │ Rent  │ £168.00 │  84.6%",
+            "3 │ Seeds │  £30.50 │  15.4%",
+            "4 │ Total │ £198.50 │ 100%",
+            "5 │ Rate  │    5%   │  £9.93",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(grid(&values, None), expected);
+    }
+
+    #[test]
+    fn plain_numbers_show_as_a_percentage_times_100_percent() {
+        let values = Sheet::from_csv("1187,2382,=A1/B1,=A1/B1*100%\n").evaluate();
+        let shown: Vec<String> = values[0][2..]
+            .iter()
+            .map(|v| match shown(v) {
+                Shown::Number { whole, fraction } => whole + &fraction,
+                Shown::Text(t) => t,
+            })
+            .collect();
+        assert_eq!(shown, ["0.4983207389", "49.8%"]);
     }
 
     #[test]
