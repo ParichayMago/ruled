@@ -45,10 +45,12 @@ you've typed are never written over. - works as it does for insert.
 
 ruled delete rents.csv 7 takes out row 7, moving the rows below it up one
 and their formulas with them, so =B8-C8 becomes =B7-C7 and =SUM(D2:D9)
-shrinks to =SUM(D2:D8). If another cell uses a cell in row 7, such as a
-running balance that uses the row above, it lists those cells and changes
-nothing, so you can fix them first. It shows what the row held, so you
-can check it was the right one. - works as it does for insert.
+shrinks to =SUM(D2:D8). A formula filled down a column, such as a running
+balance, carries on from the row above the one taken out: =F7+D8-E8 on
+row 8 becomes =F6+D7-E7 on row 7. If any other cell uses a cell in row 7,
+it lists those cells and changes nothing, so you can fix them first. It
+shows what the row held, so you can check it was the right one. - works
+as it does for insert.
 
 In a terminal the grid fits the window: long words are shortened with …,
 and if that isn't enough the columns are printed in parts, one under
@@ -349,6 +351,12 @@ fn delete(path: &str, row: usize) -> ExitCode {
             count(deleted.changed, "formula", "formulas"),
             deleted.removed,
         );
+        if !deleted.carried_on.is_empty() {
+            report.push_str("Carried on from the row above the one taken out:\n");
+            for formula in &deleted.carried_on {
+                report.push_str(&format!("  {formula}\n"));
+            }
+        }
         if !deleted.notes.is_empty() {
             report.push_str("Worth a look:\n");
             for note in &deleted.notes {

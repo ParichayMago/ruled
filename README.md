@@ -148,9 +148,30 @@ the row is the first or last in the range. It shows what the row held, so
 you can check it was the right one; the rest of the file is kept as it was
 written.
 
-If any other cell uses a cell in the row, or a range inside it, it would
-have nothing left to use. Then the command lists those cells and changes
-nothing:
+A running balance carries on from the row above the one taken out. If the
+padlocks went into the cash book twice, on rows 7 and 8:
+
+```
+$ ruled delete cashbook.csv 8
+Took out row 8 of cashbook.csv; 5 formulas changed to follow. It held:
+  2026-06-14,Shed padlocks,Repairs,,12.99,=F7+D8-E8
+Carried on from the row above the one taken out:
+  F8: =F7+D8-E8
+```
+
+The next entry's balance was `=F8+D9-E9`, using the doubled entry's
+balance in F8. It's now `=F7+D8-E8`, picking up from the first padlocks,
+so every balance below is as if they had been entered once. This works for
+any formula filled down a column, which is the formula above it moved down
+a row (as `ruled fill` makes them): each reference it had to the row taken
+out moves to the row above, keeping the same distance as the rest of the
+column.
+
+Any other cell that uses a cell in the row, or a range inside it, would
+have nothing left to use. That includes a `$` row such as `F$8`, a formula
+that isn't the one above it moved down, and the balance after the very
+first entry, which has no balance above to carry on from. Then the command
+lists those cells and changes nothing:
 
 ```
 $ ruled delete rents.csv 4
@@ -159,10 +180,10 @@ ruled: can't take out row 4 of rents.csv: 1 cell uses it:
 Change that formula so it doesn't use row 4, then take the row out.
 ```
 
-A running balance does this too, because each row uses the balance on the
-row above. Change those formulas first, for example so the row below uses
-the balance above the one going, then take the row out. A total that only
-adds up a range across the row doesn't count, since it just shrinks.
+To take out the first entry of a cash book, first make the second entry's
+balance start afresh, such as `=D3-E3` in place of `=F2+D3-E3`. A total
+that only adds up a range across the row is never in the way, since it
+just shrinks.
 
 `ruled delete - 4` reads the sheet from standard input and writes the new
 one to standard output.

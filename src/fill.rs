@@ -208,7 +208,7 @@ fn formula_in(
 }
 
 /// The formula, starting with `=`, as it would be one row lower.
-fn moved_down(formula: &str) -> String {
+pub fn moved_down(formula: &str) -> String {
     let mut chars: Vec<char> = formula.chars().collect();
     let src = formula.strip_prefix('=').unwrap_or(formula);
     let offset = chars.len() - src.chars().count();

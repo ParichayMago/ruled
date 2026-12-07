@@ -627,3 +627,21 @@ fn delete_from_standard_input_and_bad_rows() {
         "ruled: can't take out row 4 of the sheet: there's no row 4; the sheet has 2 rows\n"
     );
 }
+
+#[test]
+fn delete_says_which_balances_carry_on_from_the_row_above() {
+    let doubled = "Item,Spent,Balance\nStart,,100\nPadlocks,12.99,=C2-B3\n\
+                   Padlocks,12.99,=C3-B4\nWater,30,=C4-B5\n";
+    let (out, err, code) = ruled(&["delete", "-", "4"], doubled);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "Item,Spent,Balance\nStart,,100\nPadlocks,12.99,=C2-B3\nWater,30,=C3-B4\n"
+    );
+    assert_eq!(
+        err,
+        "Took out row 4 of the sheet; 1 formula changed to follow. It held:\n  \
+         Padlocks,12.99,=C3-B4\n\
+         Carried on from the row above the one taken out:\n  C4: =C3-B4\n"
+    );
+}

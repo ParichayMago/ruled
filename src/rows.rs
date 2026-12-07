@@ -3,9 +3,11 @@
 //! was written: only the line added or removed and the row numbers that
 //! moved change.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::csv::{self, Field};
+use crate::fill;
 use crate::formula::{self, CellRef, Reference, Written};
 
 pub struct Inserted {
@@ -27,6 +29,9 @@ pub struct Deleted {
     /// The row that was taken out, as it was written, without its line
     /// break.
     pub removed: String,
+    /// Formulas filled down a column, such as a running balance, that used
+    /// the row and now use the row above it instead.
+    pub carried_on: Vec<String>,
     /// Lines whose formulas couldn't be changed.
     pub notes: Vec<String>,
 }
@@ -34,7 +39,7 @@ pub struct Deleted {
 /// Which end of a reference a row number is.
 #[derive(Clone, Copy, PartialEq)]
 enum End {
-    /// A single cell.
+    /// A single cell, or both ends of a range along one row.
     Cell,
     /// The top row of a range.
     First,
@@ -46,6 +51,9 @@ enum End {
 fn ends(reference: &Reference) -> Vec<(&Written, End)> {
     match reference {
         Reference::Cell(w) => vec![(w, End::Cell)],
+        Reference::Range(a, b) if a.cell.row == b.cell.row => {
+            vec![(a, End::Cell), (b, End::Cell)]
+        }
         Reference::Range(a, b) if a.cell.row <= b.cell.row => vec![(a, End::First), (b, End::Last)],
         Reference::Range(a, b) => vec![(a, End::Last), (b, End::First)],
     }
@@ -221,6 +229,12 @@ pub fn insert_row(text: &str, at: usize) -> Result<Inserted, String> {
 /// of its cells directly, or a range wholly inside it, nothing is changed
 /// and the error lists those cells, because their formulas would have
 /// nothing left to use.
+///
+/// The exception is a formula filled down a column, such as a running
+/// balance, which is the formula above it moved down a row. That carries on
+/// from the row above the one taken out, so in a cash book where row 9 is
+/// taken out, `=F9+D10-E10` becomes `=F8+D9-E9`, keeping the same distance
+/// to each row as the rest of its column.
 pub fn delete_row(text: &str, at: usize) -> Result<Deleted, String> {
     let body = csv::without_bom(text);
     let chars: Vec<char> = body.chars().collect();
@@ -233,32 +247,68 @@ pub fn delete_row(text: &str, at: usize) -> Result<Deleted, String> {
         ));
     }
     let (formulas, unreadable) = formulas(&rows);
+    let by_cell: HashMap<(usize, usize), &Formula> =
+        formulas.iter().map(|f| ((f.row, f.col), f)).collect();
+    // Whether a formula is the one above it moved down a row.
+    let filled_down = |formula: &Formula| {
+        let Some(above) = formula
+            .row
+            .checked_sub(1)
+            .and_then(|row| by_cell.get(&(row, formula.col)))
+        else {
+            return false;
+        };
+        let moved = fill::moved_down(above.text());
+        match (
+            formula::parse(&moved[1..]),
+            formula::parse(&formula.text()[1..]),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => moved == formula.text(),
+        }
+    };
 
     let mut users = Vec::new();
+    let mut carried = Vec::new();
     for formula in formulas.iter().filter(|f| f.row != at) {
-        let used: Vec<String> = formula
+        let used: Vec<&Reference> = formula
             .refs
             .iter()
             .filter(|r| match r {
                 Reference::Cell(w) => w.cell.row == at,
                 Reference::Range(a, b) => a.cell.row == at && b.cell.row == at,
             })
-            .map(|r| match r {
+            .collect();
+        if used.is_empty() {
+            continue;
+        }
+        let relative = used.iter().all(|r| match r {
+            Reference::Cell(w) => !w.row_fixed,
+            Reference::Range(a, b) => !a.row_fixed && !b.row_fixed,
+        });
+        if at > 0 && formula.row > at && relative && filled_down(formula) {
+            carried.push(formula);
+            continue;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for r in used {
+            let name = match r {
                 Reference::Cell(w) => w.cell.to_string(),
                 Reference::Range(a, b) => format!("{}:{}", a.cell, b.cell),
-            })
-            .collect();
-        if !used.is_empty() {
-            let cell = CellRef {
-                col: formula.col,
-                row: formula.row,
             };
-            users.push(format!(
-                "  {cell}: {} uses {}",
-                formula.text(),
-                used.join(", ")
-            ));
+            if !names.contains(&name) {
+                names.push(name);
+            }
         }
+        let cell = CellRef {
+            col: formula.col,
+            row: formula.row,
+        };
+        users.push(format!(
+            "  {cell}: {} uses {}",
+            formula.text(),
+            names.join(", ")
+        ));
     }
     if !users.is_empty() {
         return Err(format!(
@@ -281,18 +331,27 @@ pub fn delete_row(text: &str, at: usize) -> Result<Deleted, String> {
     }
 
     let moved = |row: usize| if row > at { row - 1 } else { row };
-    let new_row = |row: usize, end: End| {
-        if row == at && end == End::Last {
-            row - 1
-        } else {
-            moved(row)
-        }
+    // A range's top row taken out leaves the row below it at the top. Any
+    // other use of the row is a formula carrying on from the row above.
+    let new_row = |row: usize, end: End| match end {
+        End::First if row == at => at,
+        _ if row == at => at - 1,
+        _ => moved(row),
     };
     let mut edits = Vec::new();
     let mut changed = 0;
+    let mut carried_on = Vec::new();
     for formula in formulas.iter().filter(|f| f.row != at) {
-        if formula.renumber(&chars, new_row, &mut edits).is_some() {
-            changed += 1;
+        let Some(new_text) = formula.renumber(&chars, new_row, &mut edits) else {
+            continue;
+        };
+        changed += 1;
+        if carried.iter().any(|f| std::ptr::eq(*f, formula)) {
+            let cell = CellRef {
+                col: formula.col,
+                row: moved(formula.row),
+            };
+            carried_on.push(format!("{cell}: {new_text}"));
         }
     }
     let notes = unreadable
@@ -316,6 +375,7 @@ pub fn delete_row(text: &str, at: usize) -> Result<Deleted, String> {
         text: apply(text, chars, edits),
         changed,
         removed,
+        carried_on,
         notes,
     })
 }
@@ -558,10 +618,18 @@ mod tests {
 
     #[test]
     fn will_not_take_out_a_row_other_cells_use() {
+        // The first balance has none above it to carry on from.
         assert_eq!(
-            delete_row(ALLOTMENT, 3).err().unwrap(),
-            "1 cell uses it:\n  F5: =F4+D5-E5 uses F4\n\
-             Change that formula so it doesn't use row 4, then take the row out."
+            delete_row(ALLOTMENT, 1).err().unwrap(),
+            "1 cell uses it:\n  F3: =F2+D3-E3 uses F2\n\
+             Change that formula so it doesn't use row 2, then take the row out."
+        );
+        // Nor does a fixed row, or a formula that isn't the one above it
+        // moved down.
+        assert_eq!(
+            delete_row("1\n=A1+1\n=A$2+A2\n=A$2+A3\n", 1).err().unwrap(),
+            "2 cells use it:\n  A3: =A$2+A2 uses A2\n  A4: =A$2+A3 uses A2\n\
+             Change those formulas so they don't use row 2, then take the row out."
         );
         let text = "1,2,3\n=A1*2,=SUM(A1:C1),=B1\n=B2+A1+C1:A1,=SUM(A1:A2)\n";
         assert_eq!(
@@ -602,5 +670,57 @@ mod tests {
             deleted.notes,
             ["A1: a quote here doesn't close, so formulas in the rest of row 1 weren't changed"]
         );
+    }
+
+    /// The example cash book with the compost entered twice.
+    fn doubled_compost() -> String {
+        ALLOTMENT
+            .replace(
+                "=F5+D6-E6\n",
+                "=F5+D6-E6\n2026-05-02,\"Compost, 2 tonnes\",Supplies,,90,=F6+D7-E7\n",
+            )
+            .replace(
+                "padlocks,Repairs,,12.99,=F6+D7-E7",
+                "padlocks,Repairs,,12.99,=F7+D8-E8",
+            )
+            .replace("D2:D7", "D2:D8")
+            .replace("E2:E7", "E2:E8")
+            .replace("=D9-E9", "=D10-E10")
+    }
+
+    #[test]
+    fn taking_out_a_doubled_entry_carries_the_balance_on() {
+        let doubled = doubled_compost();
+        assert_eq!(doubled.lines().count(), ALLOTMENT.lines().count() + 1);
+        assert_eq!(
+            doubled.lines().nth(7),
+            Some("2026-06-14,Shed padlocks,Repairs,,12.99,=F7+D8-E8")
+        );
+        // Either copy can go, and the balance carries on as if it had only
+        // been entered once.
+        let deleted = delete_row(&doubled, 6).unwrap();
+        assert_eq!(deleted.text, ALLOTMENT);
+        assert_eq!(deleted.carried_on, ["F7: =F6+D7-E7"]);
+        assert_eq!(deleted.changed, 5);
+        let deleted = delete_row(&doubled, 5).unwrap();
+        assert_eq!(deleted.text, ALLOTMENT);
+        assert_eq!(deleted.carried_on, ["F6: =F5+D6-E6"]);
+        // Every entry in the middle can be taken out the same way.
+        for row in 3..=7 {
+            let deleted = delete_row(ALLOTMENT, row - 1).unwrap();
+            assert_eq!(deleted.carried_on.len(), usize::from(row < 7), "row {row}");
+        }
+    }
+
+    #[test]
+    fn a_formula_filled_down_carries_on_however_it_is_written() {
+        // With spaces and small letters.
+        let text = "1,2\n3,4,=SUM(A2:B2)\n5,6,= sum(a3:b3)+c2\n7,8,=SUM(A4:B4)+C3\n";
+        let deleted = delete_row(text, 2).unwrap();
+        assert_eq!(deleted.text, "1,2\n3,4,=SUM(A2:B2)\n7,8,=SUM(A3:B3)+C2\n");
+        assert_eq!(deleted.carried_on, ["C3: =SUM(A3:B3)+C2"]);
+        // A range along the row taken out moves to the row above it.
+        let deleted = delete_row("1,2\n3,4\n=SUM(A1:B1)\n=SUM(A2:B2)\n", 1).unwrap();
+        assert_eq!(deleted.text, "1,2\n=SUM(A1:B1)\n=SUM(A1:B1)\n");
     }
 }
