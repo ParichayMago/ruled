@@ -65,7 +65,7 @@ fn truncate(s: &str, w: usize) -> String {
 /// With a `max_width`, every line fits within it. Long words are shortened
 /// with `…` first; numbers never are. If that isn't enough, the columns are
 /// split into parts printed one under another, each repeating the row
-/// numbers and, when it's narrow enough, column A.
+/// numbers and column A.
 pub fn grid(values: &[Vec<Value>], max_width: Option<usize>) -> String {
     let cols = values.iter().map(Vec::len).max().unwrap_or(0);
     if cols == 0 {
@@ -198,8 +198,7 @@ fn shrink(
 }
 
 /// Groups columns into parts that each fit in `max`, starting every part
-/// with column A when it takes up no more than a third of the width. Word
-/// columns too wide for a part on their own are shortened.
+/// with column A. Word columns too wide for a part are shortened.
 fn split(
     label_width: usize,
     col_width: &mut [usize],
@@ -207,7 +206,15 @@ fn split(
     max: usize,
 ) -> Vec<Vec<usize>> {
     let cols = col_width.len();
-    let repeat_first = cols > 1 && label_width + col_width[0] + 3 <= max / 3;
+    let repeat_first = cols > 1;
+    if repeat_first {
+        // Column A is what tells the rows apart, so it goes in every part,
+        // with its long labels shortened to keep it to about a third.
+        let cap = (max / 3)
+            .saturating_sub(label_width + 3)
+            .max(MIN_TEXT_WIDTH);
+        col_width[0] = col_width[0].min(cap).max(number_width[0]);
+    }
     let lead: Vec<usize> = if repeat_first { vec![0] } else { vec![] };
     let base = line_width(label_width, &lead, col_width);
     let room = max.saturating_sub(base + 3).max(1);
@@ -370,6 +377,36 @@ mod tests {
         assert!(parts[3].starts_with("  │ A    │ K      │ L      │ M\n"));
         // Nothing is cut short.
         assert!(!out.contains('…'));
+    }
+
+    #[test]
+    fn column_a_with_long_labels_is_shortened_and_repeated_in_every_part() {
+        let csv = "Plot,Tenant,Address,Phone,Email,Notes,Due,Paid,Owing\n\
+            \"1\",Alexandra Featherstonehaugh,14 Orchard Close,01632 960001,alex@example.org,Paid by standing order,25,25,=G2-H2\n\
+            2A,J. Okafor,3 The Rise,01632 960002,jo@example.org,Gate key returned late,12.5,10,=G3-H3\n\
+            Half plots at half rent,,,,,,=G3,=H3,=I3\n";
+        let out = grid(&Sheet::from_csv(csv).evaluate(), Some(80));
+        assert!(widest_line(&out) <= 80, "{out}");
+        let parts: Vec<&str> = out.split("\n\n").collect();
+        assert!(parts.len() > 1, "{out}");
+        for part in &parts {
+            let lines: Vec<&str> = part.lines().collect();
+            assert!(
+                lines[0].starts_with("  │ A                      │ "),
+                "{part}"
+            );
+            assert!(
+                lines[3].starts_with("2 │ 1                      │ "),
+                "{part}"
+            );
+            assert!(
+                lines[5].starts_with("4 │ Half plots at half re… │ "),
+                "{part}"
+            );
+        }
+        let last = parts.last().unwrap();
+        assert!(last.contains("│ Owing"), "{last}");
+        assert!(last.contains("3 │ 2A                     │ "), "{last}");
     }
 
     #[test]

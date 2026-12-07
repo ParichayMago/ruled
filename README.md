@@ -19,8 +19,10 @@ $ ruled examples/allotment.csv
 In a terminal, the grid is fitted to the window so rows don't wrap. Long
 words are shortened with `…` first (never below 10 characters, and numbers
 are never shortened). If the sheet is still too wide, its columns are
-printed in parts, one under another; each part repeats the row numbers and,
-if it's narrow, column A, so you can tell which row is which.
+printed in parts, one under another; each part repeats the row numbers and
+column A, so you can tell which row is which. Long labels in column A are
+shortened in that case, so it takes up no more than about a third of the
+window.
 
 - `ruled --width 100 sheet.csv` fits the grid to 100 characters instead.
 - `ruled --width 0 sheet.csv` never shortens anything.
