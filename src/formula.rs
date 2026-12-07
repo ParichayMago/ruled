@@ -406,15 +406,82 @@ impl Parser {
     }
 }
 
+/// Rows or columns: which way cells are counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Axis {
+    Row,
+    Col,
+}
+
+impl Axis {
+    /// How a row or column is written: `5` for row 4 counting from zero,
+    /// `E` for column 4.
+    pub fn name(self, n: usize) -> String {
+        match self {
+            Axis::Row => (n + 1).to_string(),
+            Axis::Col => column_name(n),
+        }
+    }
+
+    /// `row` or `column`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Axis::Row => "row",
+            Axis::Col => "column",
+        }
+    }
+}
+
+impl CellRef {
+    /// The cell's row or column, counted from zero.
+    pub fn along(self, axis: Axis) -> usize {
+        match axis {
+            Axis::Row => self.row,
+            Axis::Col => self.col,
+        }
+    }
+
+    /// The cell with its row or column changed to `n`.
+    pub fn with(self, axis: Axis, n: usize) -> CellRef {
+        match axis {
+            Axis::Row => CellRef { row: n, ..self },
+            Axis::Col => CellRef { col: n, ..self },
+        }
+    }
+}
+
 /// A cell reference written in a formula.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Written {
     pub cell: CellRef,
+    /// Where its column letters are in the formula, counted in characters.
+    pub col_letters: std::ops::Range<usize>,
+    /// Whether the column letters have a `$` before them, as in `$B5`, so
+    /// copying the formula to another column keeps them.
+    pub col_fixed: bool,
     /// Where its row number is in the formula, counted in characters.
     pub row_digits: std::ops::Range<usize>,
     /// Whether the row number has a `$` before it, as in `B$5`, so copying
     /// the formula to another row keeps it.
     pub row_fixed: bool,
+}
+
+impl Written {
+    /// Where its row number or column letters are in the formula.
+    pub fn span(&self, axis: Axis) -> std::ops::Range<usize> {
+        match axis {
+            Axis::Row => self.row_digits.clone(),
+            Axis::Col => self.col_letters.clone(),
+        }
+    }
+
+    /// Whether its row or column has a `$` before it.
+    pub fn fixed(&self, axis: Axis) -> bool {
+        match axis {
+            Axis::Row => self.row_fixed,
+            Axis::Col => self.col_fixed,
+        }
+    }
 }
 
 /// A cell or a range, such as `D2` or `D2:D7`, as written in a formula.
@@ -475,11 +542,22 @@ pub fn references(src: &str) -> Vec<Reference> {
                 .take_while(|c| c.is_ascii_digit())
                 .count();
             lexed.push(match CellRef::parse(&word) {
-                Some(cell) => Lex::Cell(Written {
-                    cell,
-                    row_digits: i - digits..i,
-                    row_fixed: chars[i - digits - 1] == '$',
-                }),
+                Some(cell) => {
+                    let col_fixed = c == '$';
+                    let letters = start + usize::from(col_fixed);
+                    let letters_end = letters
+                        + chars[letters..i]
+                            .iter()
+                            .take_while(|c| c.is_ascii_alphabetic())
+                            .count();
+                    Lex::Cell(Written {
+                        cell,
+                        col_letters: letters..letters_end,
+                        col_fixed,
+                        row_digits: i - digits..i,
+                        row_fixed: chars[i - digits - 1] == '$',
+                    })
+                }
                 None => Lex::Other,
             });
         } else if c == '"' {
@@ -520,6 +598,29 @@ pub fn references(src: &str) -> Vec<Reference> {
         }
     }
     out
+}
+
+/// The formula, starting with `=`, as it would be one row lower or one
+/// column to the right: `=D5+E5` moved down is `=D6+E6`. Rows or columns
+/// fixed with `$`, as in `B$12`, stay as they are.
+pub fn moved_on(formula: &str, axis: Axis) -> String {
+    let mut chars: Vec<char> = formula.chars().collect();
+    let src = formula.strip_prefix('=').unwrap_or(formula);
+    let offset = chars.len() - src.chars().count();
+    let mut written = Vec::new();
+    for reference in references(src) {
+        match reference {
+            Reference::Cell(w) => written.push(w),
+            Reference::Range(a, b) => written.extend([a, b]),
+        }
+    }
+    written.sort_by_key(|w| std::cmp::Reverse(w.span(axis).start));
+    for w in written.iter().filter(|w| !w.fixed(axis)) {
+        let span = w.span(axis);
+        let name = axis.name(w.cell.along(axis) + 1);
+        chars.splice(span.start + offset..span.end + offset, name.chars());
+    }
+    chars.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -677,8 +778,10 @@ mod tests {
             let chars: Vec<char> = src.chars().collect();
             let show = |w: &Written| {
                 let digits: String = chars[w.row_digits.clone()].iter().collect();
+                let letters: String = chars[w.col_letters.clone()].iter().collect();
                 let fixed = if w.row_fixed { " fixed" } else { "" };
-                format!("{} {digits}{fixed}", w.cell)
+                let col_fixed = if w.col_fixed { "fixed " } else { "" };
+                format!("{} {col_fixed}{letters} {digits}{fixed}", w.cell)
             };
             references(src)
                 .iter()
@@ -688,20 +791,37 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(found("D2-E2"), ["D2 2", "E2 2"]);
+        assert_eq!(found("D2-E2"), ["D2 D 2", "E2 E 2"]);
         assert_eq!(
-            found("SUM($D$2 : d7, F$10, $B3)"),
-            ["D2 2 fixed : D7 7", "F10 10 fixed", "B3 3"]
+            found("SUM($D$2 : d7, F$10, $B3, $AB$12)"),
+            [
+                "D2 fixed D 2 fixed : D7 d 7",
+                "F10 F 10 fixed",
+                "B3 fixed B 3",
+                "AB12 fixed AB 12 fixed"
+            ]
         );
         assert_eq!(
             found("SUMIF(C2:C13,\"A1\",D2:D13)+LOG10 (A3)+1e3+2A4"),
-            ["C2 2 : C13 13", "D2 2 : D13 13", "A3 3", "A4 4"]
+            ["C2 C 2 : C13 C 13", "D2 D 2 : D13 D 13", "A3 A 3", "A4 A 4"]
         );
-        assert_eq!(found("IF(£5>B2,\"say \"\"B3\"\"\",B4)"), ["B2 2", "B4 4"]);
+        assert_eq!(
+            found("IF(£5>B2,\"say \"\"B3\"\"\",B4)"),
+            ["B2 B 2", "B4 B 4"]
+        );
         // Broken formulas still give their references.
-        assert_eq!(found("SUM(D2:D13"), ["D2 2 : D13 13"]);
-        assert_eq!(found("A1: +B2"), ["A1 1", "B2 2"]);
-        assert_eq!(found("B5&\"owes"), ["B5 5"]);
+        assert_eq!(found("SUM(D2:D13"), ["D2 D 2 : D13 D 13"]);
+        assert_eq!(found("A1: +B2"), ["A1 A 1", "B2 B 2"]);
+        assert_eq!(found("B5&\"owes"), ["B5 B 5"]);
         assert_eq!(found("total+A0"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn moves_formulas_down_or_across() {
+        assert_eq!(moved_on("=D5+E5", Axis::Row), "=D6+E6");
+        assert_eq!(moved_on("=B5/B$12+$A5", Axis::Row), "=B6/B$12+$A6");
+        assert_eq!(moved_on("=B5/B$12+$A5", Axis::Col), "=C5/C$12+$A5");
+        assert_eq!(moved_on("= sum(z1:AZ9)", Axis::Col), "= sum(AA1:BA9)");
+        assert_eq!(moved_on("=SUM(A1:A9", Axis::Row), "=SUM(A2:A10");
     }
 }

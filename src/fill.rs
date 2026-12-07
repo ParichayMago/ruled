@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::csv::{self, Field};
-use crate::formula::{self, CellRef, Reference};
+use crate::formula::{self, Axis, CellRef};
 
 /// Cells to fill, each from the cell above it.
 #[derive(Debug, Clone, PartialEq)]
@@ -128,7 +128,7 @@ pub fn fill(text: &str, targets: &[Target]) -> Result<Filled, String> {
             let Some((formula, quoted)) = source(&new, col)? else {
                 return Err(format!("there's no formula in {above} to copy into {cell}"));
             };
-            let formula = moved_down(&formula);
+            let formula = formula::moved_on(&formula, Axis::Row);
             let was = fields.get(col).map_or("", |f| f.text.trim());
             if !was.is_empty() && !was.starts_with('=') {
                 return Err(format!(
@@ -205,25 +205,6 @@ fn formula_in(
         .get(cell.col)
         .filter(|f| f.text.trim().starts_with('='))
         .map(|f| (f.text.trim().to_string(), f.quoted)))
-}
-
-/// The formula, starting with `=`, as it would be one row lower.
-pub fn moved_down(formula: &str) -> String {
-    let mut chars: Vec<char> = formula.chars().collect();
-    let src = formula.strip_prefix('=').unwrap_or(formula);
-    let offset = chars.len() - src.chars().count();
-    let mut rows = Vec::new();
-    for reference in formula::references(src) {
-        match reference {
-            Reference::Cell(w) => rows.push(w),
-            Reference::Range(a, b) => rows.extend([a, b]),
-        }
-    }
-    for w in rows.iter().rev().filter(|w| !w.row_fixed) {
-        let digits = w.row_digits.start + offset..w.row_digits.end + offset;
-        chars.splice(digits, (w.cell.row + 2).to_string().chars());
-    }
-    chars.into_iter().collect()
 }
 
 /// The formula as a CSV field: in quotes if the cell it was copied from was,
@@ -367,7 +348,9 @@ mod tests {
 
     #[test]
     fn filling_after_inserting_gives_the_new_row_its_formulas() {
-        let inserted = crate::rows::insert_row(RENTS, 3).unwrap().text;
+        let inserted = crate::layout::insert(RENTS, crate::formula::Axis::Row, 3)
+            .unwrap()
+            .text;
         let filled = fill_in(&inserted, &["4"]).unwrap();
         assert_eq!(
             line(&filled, 4),

@@ -4,8 +4,8 @@ mod date;
 mod decimal;
 mod fill;
 mod formula;
+mod layout;
 mod render;
-mod rows;
 mod sheet;
 
 use std::io::{self, Read, Write};
@@ -19,9 +19,13 @@ Usage: ruled [--width N] [--today DATE] FILE.csv
        ruled [--width N] [--today DATE] -
                                     read the sheet from standard input
        ruled check [FILE.csv...]    list broken cells in each sheet
-       ruled insert FILE.csv ROW    add a blank row, moving formulas to follow
+       ruled insert FILE.csv ROW|COLUMN
+                                    add a blank row or column, moving formulas
+                                    to follow
        ruled fill FILE.csv CELLS... copy formulas down from the cells above
-       ruled delete FILE.csv ROW    take out a row, closing up the formulas
+       ruled delete FILE.csv ROW|COLUMN
+                                    take out a row or column, closing up the
+                                    formulas
 
 ruled check works out each sheet without printing it, lists every cell
 whose formula went wrong, and exits with status 1 if there are any (or a
@@ -35,6 +39,9 @@ inside grows to cover it: =SUM(D2:D9) becomes =SUM(D2:D10). The rest of
 the file is left as it was. It also points out formulas that may need a
 look, such as a total that stops just above the new row. With - for the
 file, it reads standard input and writes the new sheet to standard output.
+With a column letter in place of the row number, ruled insert rents.csv E
+puts in a blank column E the same way: =E2-D2 becomes =F2-D2, and
+=SUM(B2:F2) grows to =SUM(B2:G2).
 
 ruled fill rents.csv F6 copies the formula in F5 into F6 with its row
 numbers moved down, so =D5+E5 becomes =D6+E6. A $ keeps a row number as it
@@ -50,7 +57,8 @@ balance, carries on from the row above the one taken out: =F7+D8-E8 on
 row 8 becomes =F6+D7-E7 on row 7. If any other cell uses a cell in row 7,
 it lists those cells and changes nothing, so you can fix them first. It
 shows what the row held, so you can check it was the right one. - works
-as it does for insert.
+as it does for insert. ruled delete rents.csv E takes out column E the
+same way.
 
 In a terminal the grid fits the window: long words are shortened with …,
 and if that isn't enough the columns are printed in parts, one under
@@ -84,10 +92,10 @@ struct Options {
 enum Parsed {
     Show(Options),
     Check(Vec<String>),
-    /// A sheet and the row to put in, counted from zero.
-    Insert(String, usize),
-    /// A sheet and the row to take out, counted from zero.
-    Delete(String, usize),
+    /// A sheet and the row or column to put in, counted from zero.
+    Insert(String, formula::Axis, usize),
+    /// A sheet and the row or column to take out, counted from zero.
+    Delete(String, formula::Axis, usize),
     /// A sheet and the cells to fill from the cells above them.
     Fill(String, Vec<fill::Target>),
     Help,
@@ -142,16 +150,20 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             Some("insert") => ("insert", "insert"),
             _ => ("delete", "take out"),
         };
-        let [path, row] = <[String; 2]>::try_from(plain).map_err(|_| {
-            format!("{name} needs a sheet and a row number, such as: ruled {name} rents.csv 5")
+        let [path, which] = <[String; 2]>::try_from(plain).map_err(|_| {
+            format!(
+                "{name} needs a sheet and a row number or column letter, \
+                 such as: ruled {name} rents.csv 5"
+            )
         })?;
-        let row = row.parse::<usize>().ok().filter(|&n| n > 0).ok_or(format!(
-            "the row to {doing} must be a number from 1, not '{row}'"
+        let (axis, at) = row_or_column(&which).ok_or(format!(
+            "the row or column to {doing} must be a row number from 1 or a column \
+             letter such as E, not '{which}'"
         ))?;
         return Ok(if name == "insert" {
-            Parsed::Insert(path, row - 1)
+            Parsed::Insert(path, axis, at)
         } else {
-            Parsed::Delete(path, row - 1)
+            Parsed::Delete(path, axis, at)
         });
     }
     let mut path = None;
@@ -189,6 +201,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
     }
     let path = path.ok_or("which sheet? give a file name, or - for standard input")?;
     Ok(Parsed::Show(Options { path, width, today }))
+}
+
+/// Reads a row number such as `5` or column letters such as `E`, giving
+/// which it is and the row or column counted from zero.
+fn row_or_column(s: &str) -> Option<(formula::Axis, usize)> {
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        let row = s.parse::<usize>().ok()?.checked_sub(1)?;
+        return Some((formula::Axis::Row, row));
+    }
+    let cell = formula::CellRef::parse(&format!("{s}1"))?;
+    s.chars()
+        .all(|c| c.is_ascii_alphabetic())
+        .then_some((formula::Axis::Col, cell.col))
 }
 
 fn read_sheet(path: &str) -> io::Result<String> {
@@ -321,13 +346,14 @@ fn edit_sheet(
     ExitCode::SUCCESS
 }
 
-fn insert(path: &str, row: usize) -> ExitCode {
+fn insert(path: &str, axis: formula::Axis, at: usize) -> ExitCode {
+    let word = axis.word();
     edit_sheet(path, |text, name| {
-        let inserted = rows::insert_row(text, row)
-            .map_err(|message| format!("can't insert a row in {name}: {message}"))?;
+        let inserted = layout::insert(text, axis, at)
+            .map_err(|message| format!("can't insert a {word} in {name}: {message}"))?;
         let mut report = format!(
-            "Added a blank row {} to {}; {} changed to follow.\n",
-            row + 1,
+            "Added a blank {word} {} to {}; {} changed to follow.\n",
+            axis.name(at),
             name,
             count(inserted.changed, "formula", "formulas"),
         );
@@ -341,18 +367,23 @@ fn insert(path: &str, row: usize) -> ExitCode {
     })
 }
 
-fn delete(path: &str, row: usize) -> ExitCode {
+fn delete(path: &str, axis: formula::Axis, at: usize) -> ExitCode {
+    let (word, which) = (axis.word(), axis.name(at));
     edit_sheet(path, |text, name| {
-        let deleted = rows::delete_row(text, row)
-            .map_err(|message| format!("can't take out row {} of {name}: {message}", row + 1))?;
+        let deleted = layout::delete(text, axis, at)
+            .map_err(|message| format!("can't take out {word} {which} of {name}: {message}"))?;
         let mut report = format!(
-            "Took out row {} of {name}; {} changed to follow. It held:\n  {}\n",
-            row + 1,
+            "Took out {word} {which} of {name}; {} changed to follow. It held:\n  {}\n",
             count(deleted.changed, "formula", "formulas"),
             deleted.removed,
         );
         if !deleted.carried_on.is_empty() {
-            report.push_str("Carried on from the row above the one taken out:\n");
+            report.push_str(match axis {
+                formula::Axis::Row => "Carried on from the row above the one taken out:\n",
+                formula::Axis::Col => {
+                    "Carried on from the column to the left of the one taken out:\n"
+                }
+            });
             for formula in &deleted.carried_on {
                 report.push_str(&format!("  {formula}\n"));
             }
@@ -431,9 +462,9 @@ fn main() -> ExitCode {
     let options = match parse_args(std::env::args().skip(1)) {
         Ok(Parsed::Show(options)) => options,
         Ok(Parsed::Check(paths)) => return check(paths),
-        Ok(Parsed::Insert(path, row)) => return insert(&path, row),
+        Ok(Parsed::Insert(path, axis, at)) => return insert(&path, axis, at),
         Ok(Parsed::Fill(path, targets)) => return fill(&path, &targets),
-        Ok(Parsed::Delete(path, row)) => return delete(&path, row),
+        Ok(Parsed::Delete(path, axis, at)) => return delete(&path, axis, at),
         Ok(Parsed::Help) => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;

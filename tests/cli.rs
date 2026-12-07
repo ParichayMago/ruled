@@ -10,12 +10,8 @@ fn ruled(args: &[&str], stdin: &str) -> (String, String, i32) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
+    // ruled may stop before reading, such as when an argument is wrong.
+    let _ = child.stdin.take().unwrap().write_all(stdin.as_bytes());
     let out = child.wait_with_output().unwrap();
     (
         String::from_utf8(out.stdout).unwrap(),
@@ -477,7 +473,9 @@ fn insert_needs_a_sheet_and_a_row_in_it() {
     let (_, err, code) = ruled(&["insert", "-", "0"], "");
     assert_eq!(code, 2);
     assert!(
-        err.starts_with("ruled: the row to insert must be a number from 1"),
+        err.starts_with(
+            "ruled: the row or column to insert must be a row number from 1 or a column letter"
+        ),
         "{err}"
     );
     let (out, err, code) = ruled(&["insert", "-", "9"], RENTS);
@@ -614,10 +612,13 @@ fn delete_from_standard_input_and_bad_rows() {
         err,
         "Took out row 1 of the sheet; 1 formula changed to follow. It held:\n  Due\n"
     );
-    let (_, err, code) = ruled(&["delete", "-", "x"], "");
+    let (_, err, code) = ruled(&["delete", "-", "5x"], "");
     assert_eq!(code, 2);
     assert!(
-        err.starts_with("ruled: the row to take out must be a number from 1, not 'x'"),
+        err.starts_with(
+            "ruled: the row or column to take out must be a row number from 1 or a column \
+             letter such as E, not '5x'"
+        ),
         "{err}"
     );
     let (_, err, code) = ruled(&["delete", "-", "4"], "a\nb\n");
@@ -643,5 +644,36 @@ fn delete_says_which_balances_carry_on_from_the_row_above() {
         "Took out row 4 of the sheet; 1 formula changed to follow. It held:\n  \
          Padlocks,12.99,=C3-B4\n\
          Carried on from the row above the one taken out:\n  C4: =C3-B4\n"
+    );
+}
+
+#[test]
+fn insert_and_delete_take_a_column_letter() {
+    let roll = "Plot,Deposit,Due\n\"1\",£20.00,=B2*2\nTotal,=SUM(B2:B2),=SUM(C2:C2)\n";
+    let (out, err, code) = ruled(&["insert", "-", "C"], roll);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        "Plot,Deposit,,Due\n\"1\",£20.00,,=B2*2\nTotal,=SUM(B2:B2),,=SUM(D2:D2)\n"
+    );
+    assert_eq!(
+        err,
+        "Added a blank column C to the sheet; 1 formula changed to follow.\n\
+         Worth a look:\n  D2: =B2*2 still uses B2, to the left of the new column C\n"
+    );
+    let (out, err, code) = ruled(&["delete", "-", "c"], &out);
+    assert_eq!((code, out.as_str()), (0, roll), "{err}");
+    assert_eq!(
+        err,
+        "Took out column C of the sheet; 1 formula changed to follow. It held:\n  \
+         no filled cells\n"
+    );
+    let (out, err, code) = ruled(&["delete", "-", "B"], roll);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "ruled: can't take out column B of the sheet: 1 cell uses it:\n  \
+         C2: =B2*2 uses B2\n\
+         Change that formula so it doesn't use column B, then take the column out.\n"
     );
 }

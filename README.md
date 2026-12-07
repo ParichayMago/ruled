@@ -188,6 +188,47 @@ just shrinks.
 `ruled delete - 4` reads the sheet from standard input and writes the new
 one to standard output.
 
+## Adding or taking out a column
+
+`ruled insert` and `ruled delete` take a column letter in place of a row
+number and work the same way across. To put a Key deposit column between
+Deposit in D and Due in E:
+
+```
+$ ruled insert rents.csv E
+Added a blank column E to rents.csv; 12 formulas changed to follow.
+Worth a look:
+  F2:F5: =C2+D2, and the same down to F5, still use D2 and the cells below it, to the left of the new column E
+```
+
+Due and every column to its right move one column right, and every
+formula keeps using the same cells: Owing, `=E2-F2`, becomes `=F2-G2`, and
+the totals `=SUM(E2:E5)` become `=SUM(F2:F5)`. A range the new column lands
+inside grows, so `=SUM(B2:F2)` becomes `=SUM(B2:G2)`. Each row gets an
+empty cell in column E, apart from rows that end before it, which have no
+cells to move. Type the heading and deposits in, then add the new column to
+Due's formula, as the note above suggests: `ruled fill rents.csv F3:F5`
+copies a changed `F2` down the column.
+
+`ruled delete rents.csv E` takes column E out, moving the columns to its
+right one column left and shrinking ranges across it. It shows the
+column's filled cells, so you can check it was the right one. As with
+rows, if another cell uses a cell in the column it lists those cells and
+changes nothing, and a formula filled across a row, such as a running
+total by month, carries on from the column to the left. Formulas filled
+down a column are listed together:
+
+```
+$ ruled delete rents.csv D
+ruled: can't take out column D of rents.csv: 4 cells use it:
+  E2:E5: =C2+D2, and the same down to E5, use D2 and the cells below
+Change those formulas so they don't use column D, then take the column out.
+```
+
+Cells can't be moved along a row with a quote that doesn't close before
+the column, because the cells after that quote are lost; fix it first
+(`ruled check` shows it).
+
 ## Building
 
 ```
