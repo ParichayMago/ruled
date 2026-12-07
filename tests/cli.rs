@@ -146,6 +146,26 @@ fn check_lists_broken_cells_for_each_sheet_and_fails() {
 }
 
 #[test]
+fn both_commands_point_to_the_line_with_a_missing_quote() {
+    let cash = "Item,Spend\nFees,240\n\"Seed order, Kings,38.5\nWater,62.18\n\"Compost, 2 tonnes\",90\nTotal,=SUM(B2:B5)\n";
+    let message =
+        "A3: #QUOTE! the quote before 'Seed order, Kings,38…' on line 3 has no closing quote";
+
+    let (out, err, code) = ruled(&["-"], cash);
+    assert_eq!(code, 0);
+    assert_eq!(err, format!("{message}\n"));
+    assert!(out.contains("5 │ Compost, 2 tonnes │   90"), "{out}");
+    assert!(out.contains("6 │ Total             │ #QUOTE!"), "{out}");
+
+    let (out, _, code) = ruled_in("quote", &[("cash.csv", cash)], &["check"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        out,
+        format!("cash.csv: {message}\nChecked 1 sheet: 1 broken cell in 1 sheet.\n")
+    );
+}
+
+#[test]
 fn check_passes_clean_sheets() {
     let files = [("budget.csv", GOOD), ("rents.csv", GOOD)];
     let (out, _, code) = ruled_in("clean", &files, &["check", "budget.csv", "rents.csv"]);

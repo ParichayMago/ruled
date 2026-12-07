@@ -15,6 +15,9 @@ pub enum Content {
         source: String,
         parsed: Result<Expr, String>,
     },
+    /// A cell the CSV reader couldn't make sense of, or one after it on the
+    /// same line.
+    Unreadable(CellError),
 }
 
 impl Content {
@@ -74,6 +77,8 @@ pub enum ErrorKind {
     Num,
     /// A formula that depends on itself.
     Cycle,
+    /// A quote in the file that doesn't close.
+    Quote,
 }
 
 impl ErrorKind {
@@ -85,6 +90,7 @@ impl ErrorKind {
             ErrorKind::DivZero => "#DIV/0!",
             ErrorKind::Num => "#NUM!",
             ErrorKind::Cycle => "#CYCLE!",
+            ErrorKind::Quote => "#QUOTE!",
         }
     }
 }
@@ -123,11 +129,34 @@ pub struct Sheet {
 
 impl Sheet {
     pub fn from_csv(text: &str) -> Sheet {
-        let rows: Vec<Vec<Content>> = csv::parse(text)
+        let fields = csv::parse(text);
+        let cols = fields.iter().map(Vec::len).max().unwrap_or(0);
+        let rows = fields
             .iter()
-            .map(|row| row.iter().map(Content::from_field).collect())
+            .enumerate()
+            .map(|(row, fields)| {
+                let mut cells: Vec<Content> = fields.iter().map(Content::from_field).collect();
+                let last = fields.len().saturating_sub(1);
+                if let Some(problem) = fields.last().and_then(|f| f.problem.as_ref()) {
+                    // The rest of the line went into the broken cell, so the
+                    // cells after it are unknown rather than empty.
+                    let origin = CellRef { col: last, row };
+                    cells[last] = Content::Unreadable(CellError {
+                        kind: ErrorKind::Quote,
+                        message: problem.clone(),
+                        origin: Some(origin),
+                    });
+                    while cells.len() < cols {
+                        cells.push(Content::Unreadable(CellError {
+                            kind: ErrorKind::Quote,
+                            message: format!("the rest of this line went into {origin}"),
+                            origin: Some(origin),
+                        }));
+                    }
+                }
+                cells
+            })
             .collect();
-        let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
         Sheet { rows, cols }
     }
 
@@ -257,6 +286,7 @@ impl Evaluator<'_> {
             Content::Empty => return Value::Empty,
             Content::Number(n) => return Value::Number(*n),
             Content::Text(t) => return Value::Text(t.clone()),
+            Content::Unreadable(e) => return Value::Error(e.clone()),
             Content::Formula { source, parsed } => (source, parsed),
         };
         match self.state.get(&cell) {
@@ -615,6 +645,32 @@ mod tests {
         assert_eq!(v[2][0], num(25.0));
         assert_eq!(kind(&v[2][1]), ErrorKind::Syntax);
         assert_eq!(kind(&v[2][2]), ErrorKind::Syntax);
+    }
+
+    #[test]
+    fn a_missing_quote_breaks_the_rest_of_its_line_only() {
+        let v = eval(
+            "Item,Spend,Balance\n\
+             Fees,-240,=0-B2\n\
+             \"Seed order, Kings,38.5,=C2-B3\n\
+             Water,62.18,=C3-B4\n\
+             \"Compost, 2 tonnes\",90,=C4-B5\n\
+             Total,=SUM(B2:B5),=C5\n",
+        );
+        assert_eq!(v.len(), 6, "every line is still a row");
+        let a3 = CellRef { col: 0, row: 2 };
+        for cell in &v[2] {
+            match cell {
+                Value::Error(e) => assert_eq!((e.kind, e.origin), (ErrorKind::Quote, Some(a3))),
+                other => panic!("expected an error, got {other:?}"),
+            }
+        }
+        assert_eq!(v[3][1], num(62.18));
+        assert_eq!(v[4][0], Value::Text("Compost, 2 tonnes".into()));
+        // Figures that depend on the lost cells say so instead of using 0.
+        assert_eq!(kind(&v[3][2]), ErrorKind::Quote);
+        assert_eq!(kind(&v[5][1]), ErrorKind::Quote);
+        assert_eq!(kind(&v[5][2]), ErrorKind::Quote);
     }
 
     #[test]

@@ -111,5 +111,12 @@ under the grid says why:
 | `#DIV/0!` | division by zero |
 | `#NUM!` | the result is too large |
 | `#CYCLE!` | the formula depends on its own value, such as a total inside its own range |
+| `#QUOTE!` | a cell opens a double quote that doesn't close at the end of the cell |
 
 Cells that use an errored cell show the same code.
+
+When a quote doesn't close, the message gives the line it's on, for example
+`the quote before 'Seed order, Kings,Su…' on line 14 has no closing quote`.
+The rest of that line can't be read, so every cell from the quote to the end
+of the row shows `#QUOTE!`, as do the figures worked out from them. The
+lines after it are read as usual.
