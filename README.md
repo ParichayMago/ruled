@@ -61,6 +61,47 @@ The hook runs in the top folder of the repository and checks the sheets as
 they are on disk. If `ruled` isn't on your `PATH`, write its full path
 instead. `git commit --no-verify` skips the hook when you need to.
 
+## Adding a row
+
+`ruled insert` puts a blank row into a sheet's file and changes the
+formulas to follow. If plot 3 on row 4 is split into 3A and 3B, this makes
+row 5 the blank row for 3B:
+
+```
+$ ruled insert rents.csv 5
+Added a blank row 5 to rents.csv; 14 formulas changed to follow.
+```
+
+The old row 5 and every row below it move down one, and every formula still
+uses the same cells as before, wherever it is in the sheet: `=B5-C5` on the
+old row 5 becomes `=B6-C6`, and `=IF(D9>0,…)` becomes `=IF(D10>0,…)`. A
+range the new row lands inside grows to cover it, so the totals
+`=SUM(C2:C9)` become `=SUM(C2:C10)`. `$` signs make no difference. The new
+row is blank, so type its cells in, including formulas such as its own
+`=B5-C5`. Nothing else in the file changes: quotes, spaces and line endings
+stay as they were written.
+
+A range only grows when the new row is inside it. A row put in just above a
+range's first row or just below its last row is outside it, so the command
+points such totals out, along with a formula on the row below that still
+uses the row above the new one, as a running balance does:
+
+```
+$ ruled insert rents.csv 10
+Added a blank row 10 to rents.csv; 0 formulas changed to follow.
+Worth a look:
+  B12: =SUM(B2:B9) stops just above the new row 10, so it doesn't include it
+  C12: =SUM(C2:C9) stops just above the new row 10, so it doesn't include it
+  ...
+```
+
+To add a plot at the end of the list, either change such a total by hand or
+put the row in above the last plot and move that plot's line down.
+
+The row can be anywhere from 1 to one past the last row. With `-` for the
+file, as in `ruled insert - 5`, it reads the sheet from standard input and
+writes the new one to standard output.
+
 ## Building
 
 ```

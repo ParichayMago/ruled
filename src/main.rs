@@ -3,6 +3,7 @@ mod csv;
 mod date;
 mod decimal;
 mod formula;
+mod insert;
 mod render;
 mod sheet;
 
@@ -17,11 +18,20 @@ Usage: ruled [--width N] [--today DATE] FILE.csv
        ruled [--width N] [--today DATE] -
                                     read the sheet from standard input
        ruled check [FILE.csv...]    list broken cells in each sheet
+       ruled insert FILE.csv ROW    add a blank row, moving formulas to follow
 
 ruled check works out each sheet without printing it, lists every cell
 whose formula went wrong, and exits with status 1 if there are any (or a
 sheet can't be read), so it can stop a git commit. With no file names it
 checks every .csv file in the current folder.
+
+ruled insert rents.csv 5 puts a blank row 5 in the file, moving the old
+row 5 and those below it down one. Formulas are changed to use the same
+cells as before, so =B5-C5 becomes =B6-C6, and a range the new row lands
+inside grows to cover it: =SUM(D2:D9) becomes =SUM(D2:D10). The rest of
+the file is left as it was. It also points out formulas that may need a
+look, such as a total that stops just above the new row. With - for the
+file, it reads standard input and writes the new sheet to standard output.
 
 In a terminal the grid fits the window: long words are shortened with …,
 and if that isn't enough the columns are printed in parts, one under
@@ -55,6 +65,8 @@ struct Options {
 enum Parsed {
     Show(Options),
     Check(Vec<String>),
+    /// A sheet and the row to put in, counted from zero.
+    Insert(String, usize),
     Help,
 }
 
@@ -72,6 +84,25 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
             }
         }
         return Ok(Parsed::Check(paths));
+    }
+    if args.peek().map(String::as_str) == Some("insert") {
+        args.next();
+        let mut plain = Vec::new();
+        for arg in args {
+            match arg.as_str() {
+                "-h" | "--help" => return Ok(Parsed::Help),
+                "-" => plain.push(arg),
+                _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
+                _ => plain.push(arg),
+            }
+        }
+        let [path, row] = <[String; 2]>::try_from(plain).map_err(|_| {
+            "insert needs a sheet and a row number, such as: ruled insert rents.csv 5"
+        })?;
+        let row = row.parse::<usize>().ok().filter(|&n| n > 0).ok_or(format!(
+            "the row to insert must be a number from 1, not '{row}'"
+        ))?;
+        return Ok(Parsed::Insert(path, row - 1));
     }
     let mut path = None;
     let mut width = None;
@@ -204,6 +235,47 @@ fn check(mut paths: Vec<String>) -> ExitCode {
     }
 }
 
+fn insert(path: &str, row: usize) -> ExitCode {
+    let text = match read_sheet(path) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("ruled: can't read {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let name = if path == "-" { "the sheet" } else { path };
+    let inserted = match insert::insert_row(&text, row) {
+        Ok(inserted) => inserted,
+        Err(message) => {
+            eprintln!("ruled: can't insert a row in {name}: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut report = format!(
+        "Added a blank row {} to {}; {} changed to follow.\n",
+        row + 1,
+        name,
+        count(inserted.changed, "formula", "formulas"),
+    );
+    if !inserted.notes.is_empty() {
+        report.push_str("Worth a look:\n");
+        for note in &inserted.notes {
+            report.push_str(&format!("  {note}\n"));
+        }
+    }
+    if path == "-" {
+        let _ = io::stdout().write_all(inserted.text.as_bytes());
+        eprint!("{report}");
+    } else {
+        if let Err(e) = std::fs::write(path, &inserted.text) {
+            eprintln!("ruled: can't write {path}: {e}");
+            return ExitCode::FAILURE;
+        }
+        let _ = io::stdout().write_all(report.as_bytes());
+    }
+    ExitCode::SUCCESS
+}
+
 /// The width of the terminal standard output goes to, if it is one.
 fn terminal_width() -> Option<usize> {
     use std::io::IsTerminal;
@@ -248,6 +320,7 @@ fn main() -> ExitCode {
     let options = match parse_args(std::env::args().skip(1)) {
         Ok(Parsed::Show(options)) => options,
         Ok(Parsed::Check(paths)) => return check(paths),
+        Ok(Parsed::Insert(path, row)) => return insert(&path, row),
         Ok(Parsed::Help) => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;

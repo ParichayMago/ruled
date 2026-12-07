@@ -410,3 +410,81 @@ fn usage() {
     assert_eq!(code, 2);
     assert!(err.contains("Usage"));
 }
+
+const RENTS: &str = "Plot,Rent,Paid,Due\n\
+                     \"1\",£42.00,£42.00,=B2-C2\n\
+                     \"2\",£42.00,£20.00,=B3-C3\n\
+                     \"3\",£42.00,£42.00,=B4-C4\n\
+                     \"4\",£21.00,,=B5-C5\n\
+                     Total,=SUM(B2:B5),=SUM(C2:C5),=SUM(D2:D5)\n";
+
+#[test]
+fn insert_adds_a_row_to_the_file_and_formulas_follow() {
+    let dir = std::env::temp_dir().join(format!("ruled-test-{}-insert", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rents.csv");
+    std::fs::write(&path, RENTS).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_ruled"))
+        .args(["insert", path.to_str().unwrap(), "5"])
+        .output()
+        .unwrap();
+    let after = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!(
+            "Added a blank row 5 to {}; 4 formulas changed to follow.\n",
+            path.display()
+        )
+    );
+    assert_eq!(
+        after,
+        "Plot,Rent,Paid,Due\n\
+         \"1\",£42.00,£42.00,=B2-C2\n\
+         \"2\",£42.00,£20.00,=B3-C3\n\
+         \"3\",£42.00,£42.00,=B4-C4\n\
+         \n\
+         \"4\",£21.00,,=B6-C6\n\
+         Total,=SUM(B2:B6),=SUM(C2:C6),=SUM(D2:D6)\n"
+    );
+}
+
+#[test]
+fn insert_from_standard_input_points_out_totals_that_miss_the_row() {
+    let (out, err, code) = ruled(&["insert", "-", "6"], RENTS);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.ends_with("=B5-C5\n\nTotal,=SUM(B2:B5),=SUM(C2:C5),=SUM(D2:D5)\n"));
+    assert_eq!(
+        err,
+        "Added a blank row 6 to the sheet; 0 formulas changed to follow.\n\
+         Worth a look:\n  \
+         B7: =SUM(B2:B5) stops just above the new row 6, so it doesn't include it\n  \
+         C7: =SUM(C2:C5) stops just above the new row 6, so it doesn't include it\n  \
+         D7: =SUM(D2:D5) stops just above the new row 6, so it doesn't include it\n"
+    );
+}
+
+#[test]
+fn insert_needs_a_sheet_and_a_row_in_it() {
+    let (_, err, code) = ruled(&["insert", "-"], "");
+    assert_eq!(code, 2);
+    assert!(
+        err.starts_with("ruled: insert needs a sheet and a row number"),
+        "{err}"
+    );
+    let (_, err, code) = ruled(&["insert", "-", "0"], "");
+    assert_eq!(code, 2);
+    assert!(
+        err.starts_with("ruled: the row to insert must be a number from 1"),
+        "{err}"
+    );
+    let (out, err, code) = ruled(&["insert", "-", "9"], RENTS);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert_eq!(
+        err,
+        "ruled: can't insert a row in the sheet: row 9 is past the end of the sheet, \
+         which has 6 rows; the new row can be 1 to 7\n"
+    );
+}

@@ -25,24 +25,68 @@ pub struct Field {
     /// Why the field couldn't be read. Such a field is always the last in
     /// its row, because the rest of the line is lost.
     pub problem: Option<String>,
+    /// Where the field begins, just after the comma or line break before
+    /// it, counted in characters from the start of the text after any byte
+    /// order mark.
+    pub start: usize,
+}
+
+/// The text with any byte order mark taken off, as the positions in
+/// [`Field::start`] count it.
+pub fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
+/// Where each character of a field's text came from, as positions in
+/// `chars`, the characters of the text it was read from (without its byte
+/// order mark).
+pub fn positions(chars: &[char], field: &Field) -> Vec<usize> {
+    let mut at = field.start;
+    if field.quoted {
+        while chars
+            .get(at)
+            .is_some_and(|c| *c != '"' && c.is_whitespace())
+        {
+            at += 1;
+        }
+        at += 1;
+    }
+    let mut in_quotes = field.quoted;
+    let mut out = Vec::new();
+    for _ in field.text.chars() {
+        while in_quotes && chars.get(at) == Some(&'"') {
+            if chars.get(at + 1) == Some(&'"') {
+                at += 1;
+                break;
+            }
+            in_quotes = false;
+            at += 1;
+        }
+        out.push(at);
+        at += 1;
+    }
+    out
 }
 
 /// Splits CSV text into rows of fields. Every line of the file is a row,
 /// including blank ones, so row numbers match line numbers.
 pub fn parse(text: &str) -> Vec<Vec<Field>> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = without_bom(text);
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
     let mut quoted = false;
     let mut in_quotes = false;
-    fn end_field(field: &mut String, quoted: &mut bool, row: &mut Vec<Field>) {
+    fn end_field(field: &mut String, quoted: &mut bool, start: usize, row: &mut Vec<Field>) {
         row.push(Field {
             text: std::mem::take(field),
             quoted: std::mem::take(quoted),
             problem: None,
+            start,
         });
     }
+    // Where the current field begins.
+    let mut field_start = 0;
     // The line being read, counting from 1.
     let mut line = 1;
     // The position just after the quote that opened the current quoted
@@ -65,9 +109,10 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
             in_words = false;
             if let Some((resume, len)) = rewind.take() {
                 field.truncate(len);
-                end_field(&mut field, &mut quoted, &mut row);
+                end_field(&mut field, &mut quoted, field_start, &mut row);
                 depth = 0;
                 i = resume;
+                field_start = resume;
                 continue;
             }
         }
@@ -97,11 +142,13 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
                 text,
                 quoted: true,
                 problem: Some(problem),
+                start: field_start,
             });
             rows.push(std::mem::take(&mut row));
             field.clear();
             (in_quotes, quoted) = (false, false);
             i = (end + 1).min(chars.len());
+            field_start = i;
             line = quote_line + 1;
             continue;
         }
@@ -158,21 +205,23 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
             }
             ',' => {
                 rewind = None;
-                end_field(&mut field, &mut quoted, &mut row);
+                end_field(&mut field, &mut quoted, field_start, &mut row);
+                field_start = i;
             }
             '\r' if chars.get(i) == Some(&'\n') => {}
             '\n' => {
                 line += 1;
                 depth = 0;
                 rewind = None;
-                end_field(&mut field, &mut quoted, &mut row);
+                end_field(&mut field, &mut quoted, field_start, &mut row);
                 rows.push(std::mem::take(&mut row));
+                field_start = i;
             }
             _ => field.push(c),
         }
     }
     if !field.is_empty() || !row.is_empty() || quoted {
-        end_field(&mut field, &mut quoted, &mut row);
+        end_field(&mut field, &mut quoted, field_start, &mut row);
         rows.push(row);
     }
     rows
@@ -191,24 +240,63 @@ mod tests {
     }
 
     #[test]
-    fn remembers_which_fields_were_quoted() {
-        let field = |text: &str, quoted| Field {
+    fn remembers_which_fields_were_quoted_and_where_they_start() {
+        let field = |text: &str, quoted, start| Field {
             text: text.into(),
             quoted,
             problem: None,
+            start,
         };
         assert_eq!(
             super::parse("1,\"1\", \"2A\" ,\"\",\n\"x\""),
             vec![
                 vec![
-                    field("1", false),
-                    field("1", true),
-                    field("2A ", true),
-                    field("", true),
-                    field("", false)
+                    field("1", false, 0),
+                    field("1", true, 2),
+                    field("2A ", true, 6),
+                    field("", true, 13),
+                    field("", false, 16)
                 ],
-                vec![field("x", true)],
+                vec![field("x", true, 17)],
             ]
+        );
+    }
+
+    /// Each field's text, rebuilt from the characters [`super::positions`]
+    /// says it came from.
+    fn rebuilt(text: &str) -> Vec<Vec<String>> {
+        let chars: Vec<char> = super::without_bom(text).chars().collect();
+        super::parse(text)
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|f| {
+                        super::positions(&chars, f)
+                            .iter()
+                            .map(|&i| chars[i])
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn positions_say_where_each_character_came_from() {
+        for text in [
+            "a,b\r\n1, 2 \r\n",
+            "\u{feff}\"Compost, 2 tonnes\",  \"say \"\"hi\"\"\" ,x\n",
+            "\"=IF(D3>0,\"\"owes\"\",\"\"paid\"\")\",=SUM(A1,A2)\n",
+            "\"multi\nline\",\"\"\"\"\n=IF(D3>0,\"owes,paid)\n",
+            "\"2A\" ,=SUM(D2:D13,=SUM(E2:E13)\n",
+        ] {
+            assert_eq!(rebuilt(text), parse(text), "{text:?}");
+        }
+        // The quote in `""""` is the second of the pair.
+        let chars: Vec<char> = "\"\"\"\"".chars().collect();
+        assert_eq!(
+            super::positions(&chars, &super::parse("\"\"\"\"")[0][0]),
+            [2]
         );
     }
 

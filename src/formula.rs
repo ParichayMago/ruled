@@ -406,6 +406,118 @@ impl Parser {
     }
 }
 
+/// A cell reference written in a formula.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Written {
+    pub cell: CellRef,
+    /// Where its row number is in the formula, counted in characters.
+    pub row_digits: std::ops::Range<usize>,
+}
+
+/// A cell or a range, such as `D2` or `D2:D7`, as written in a formula.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reference {
+    Cell(Written),
+    Range(Written, Written),
+}
+
+/// Finds the cell references and ranges in formula text, reading it the way
+/// [`parse`] does but carrying on past mistakes, so a formula with a
+/// missing bracket or quote still gives the references it has. Words in
+/// quotes and names of functions aren't references.
+pub fn references(src: &str) -> Vec<Reference> {
+    enum Lex {
+        Cell(Written),
+        Colon,
+        LParen,
+        Other,
+    }
+    let chars: Vec<char> = src.chars().collect();
+    let mut lexed = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let start = i;
+        i += 1;
+        if c.is_whitespace() {
+            continue;
+        }
+        if c.is_ascii_digit() || c == '.' || c == '£' {
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+                i += 1;
+            }
+            if i < chars.len() && matches!(chars[i], 'e' | 'E') {
+                let mut j = i + 1;
+                if j < chars.len() && matches!(chars[j], '+' | '-') {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j].is_ascii_digit() {
+                    i = j;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+            lexed.push(Lex::Other);
+        } else if c.is_ascii_alphabetic() || c == '$' || c == '_' {
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '$' | '_'))
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            let digits = chars[start..i]
+                .iter()
+                .rev()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
+            lexed.push(match CellRef::parse(&word) {
+                Some(cell) => Lex::Cell(Written {
+                    cell,
+                    row_digits: i - digits..i,
+                }),
+                None => Lex::Other,
+            });
+        } else if c == '"' {
+            while i < chars.len() {
+                i += 1;
+                if chars[i - 1] == '"' {
+                    if chars.get(i) != Some(&'"') {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            lexed.push(Lex::Other);
+        } else {
+            lexed.push(match c {
+                ':' => Lex::Colon,
+                '(' => Lex::LParen,
+                _ => Lex::Other,
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut lexed = lexed.into_iter().peekable();
+    while let Some(lex) = lexed.next() {
+        let Lex::Cell(first) = lex else { continue };
+        match lexed.peek() {
+            // A function whose name looks like a cell, such as LOG10.
+            Some(Lex::LParen) => continue,
+            Some(Lex::Colon) => {
+                lexed.next();
+                match lexed.next() {
+                    Some(Lex::Cell(last)) => out.push(Reference::Range(first, last)),
+                    _ => out.push(Reference::Cell(first)),
+                }
+            }
+            _ => out.push(Reference::Cell(first)),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,5 +665,35 @@ mod tests {
         assert!(parse("total+1").is_err());
         assert!(parse("1 # 2").is_err());
         assert!(parse("SUM(A1:)").is_err());
+    }
+
+    #[test]
+    fn finds_references_and_where_their_row_numbers_are() {
+        let found = |src: &str| -> Vec<String> {
+            let chars: Vec<char> = src.chars().collect();
+            let show = |w: &Written| {
+                let digits: String = chars[w.row_digits.clone()].iter().collect();
+                format!("{} {digits}", w.cell)
+            };
+            references(src)
+                .iter()
+                .map(|r| match r {
+                    Reference::Cell(w) => show(w),
+                    Reference::Range(a, b) => format!("{} : {}", show(a), show(b)),
+                })
+                .collect()
+        };
+        assert_eq!(found("D2-E2"), ["D2 2", "E2 2"]);
+        assert_eq!(found("SUM($D$2 : d7, F$10)"), ["D2 2 : D7 7", "F10 10"]);
+        assert_eq!(
+            found("SUMIF(C2:C13,\"A1\",D2:D13)+LOG10 (A3)+1e3+2A4"),
+            ["C2 2 : C13 13", "D2 2 : D13 13", "A3 3", "A4 4"]
+        );
+        assert_eq!(found("IF(£5>B2,\"say \"\"B3\"\"\",B4)"), ["B2 2", "B4 4"]);
+        // Broken formulas still give their references.
+        assert_eq!(found("SUM(D2:D13"), ["D2 2 : D13 13"]);
+        assert_eq!(found("A1: +B2"), ["A1 1", "B2 2"]);
+        assert_eq!(found("B5&\"owes"), ["B5 5"]);
+        assert_eq!(found("total+A0"), Vec::<String>::new());
     }
 }
