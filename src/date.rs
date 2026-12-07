@@ -25,6 +25,55 @@ pub fn parse(s: &str) -> Option<i64> {
     real.then(|| days_from_civil(year, month, day))
 }
 
+/// Today's date where this computer is, from its clock and time zone.
+pub fn today() -> i64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    local_date(now).unwrap_or(now.div_euclid(86_400))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn local_date(seconds: i64) -> Option<i64> {
+    use std::ffi::{c_char, c_int, c_long};
+    use std::mem::MaybeUninit;
+
+    #[repr(C)]
+    struct Tm {
+        sec: c_int,
+        min: c_int,
+        hour: c_int,
+        mday: c_int,
+        mon: c_int,
+        year: c_int,
+        wday: c_int,
+        yday: c_int,
+        isdst: c_int,
+        gmtoff: c_long,
+        zone: *const c_char,
+    }
+    extern "C" {
+        fn localtime_r(time: *const c_long, result: *mut Tm) -> *mut Tm;
+    }
+    let seconds = c_long::try_from(seconds).ok()?;
+    let mut tm = MaybeUninit::<Tm>::uninit();
+    // SAFETY: localtime_r reads the time and fills in the `struct tm`,
+    // returning null if it can't, and keeps no pointer to either.
+    let tm = unsafe {
+        if localtime_r(&seconds, tm.as_mut_ptr()).is_null() {
+            return None;
+        }
+        tm.assume_init()
+    };
+    let (year, month, day) = (tm.year as i64 + 1900, tm.mon as i64 + 1, tm.mday as i64);
+    Some(days_from_civil(year, month, day))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn local_date(_seconds: i64) -> Option<i64> {
+    None
+}
+
 pub fn format(days: i64) -> String {
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}")
@@ -115,6 +164,18 @@ mod tests {
         ] {
             assert_eq!(parse(s), None, "{s}");
         }
+    }
+
+    #[test]
+    fn today_is_within_a_day_of_the_date_in_greenwich() {
+        let seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let utc = seconds.div_euclid(86_400);
+        assert!((today() - utc).abs() <= 1, "{}", format(today()));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert!(matches!(local_date(0), Some(-1..=1)));
     }
 
     #[test]

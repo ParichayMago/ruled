@@ -341,9 +341,16 @@ impl Sheet {
     /// Works out every cell, giving a grid of `row_count` rows by
     /// `col_count` columns.
     pub fn evaluate(&self) -> Vec<Vec<Value>> {
+        self.evaluate_on(date::today())
+    }
+
+    /// Works out every cell as if `TODAY()` were `today`, in days since
+    /// 1970-01-01.
+    pub fn evaluate_on(&self, today: i64) -> Vec<Vec<Value>> {
         let mut eval = Evaluator {
             sheet: self,
             state: HashMap::new(),
+            today,
         };
         for cell in self.evaluation_order() {
             eval.cell(cell);
@@ -441,6 +448,7 @@ enum State {
 struct Evaluator<'a> {
     sheet: &'a Sheet,
     state: HashMap<CellRef, State>,
+    today: i64,
 }
 
 impl Evaluator<'_> {
@@ -639,6 +647,10 @@ impl Evaluator<'_> {
             "IF" => {
                 arity(2..=3, "IF(test, if true, if false)")?;
                 return self.choose(args);
+            }
+            "TODAY" => {
+                arity(0..=0, "TODAY()")?;
+                return Ok(Value::Date(self.today));
             }
             "COUNTIF" => {
                 arity(2..=2, "COUNTIF(range, test)")?;
@@ -1452,6 +1464,33 @@ mod tests {
                 num(99998.0)
             ]
         );
+    }
+
+    #[test]
+    fn days_overdue_up_to_today() {
+        let day = |s: &str| date::parse(s).unwrap();
+        let v = Sheet::from_csv(
+            "Tenant,Due,Paid,Days late\n\
+             A,2026-10-01,2026-10-08,\"=IF(C2=\"\"\"\",TODAY()-B2,C2-B2)\"\n\
+             B,2026-10-01,,=IF(C3=\"\",TODAY()-B3,C3-B3)\n\
+             C,2026-11-01,,=IF(C4=\"\",TODAY()-B4,C4-B4)\n\
+             ,=TODAY(),=TODAY()+28,=today(),=TODAY(1)\n",
+        )
+        .evaluate_on(day("2026-10-15"));
+        let days_late: Vec<&Value> = v[1..4].iter().map(|row| &row[3]).collect();
+        assert_eq!(days_late, [&num(7.0), &num(14.0), &num(-17.0)]);
+        assert_eq!(
+            v[4][1..4],
+            [
+                Value::Date(day("2026-10-15")),
+                Value::Date(day("2026-11-12")),
+                Value::Date(day("2026-10-15"))
+            ]
+        );
+        match &v[4][4] {
+            Value::Error(e) => assert_eq!(e.message, "TODAY is written TODAY()"),
+            other => panic!("expected an error, got {other:?}"),
+        }
     }
 
     #[test]

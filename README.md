@@ -106,6 +106,7 @@ Formulas can use `+ - * / ^`, brackets, cell references, ranges such as
 | `ABS(x)` | `x` without its sign |
 | `IF(test, if true, if false)` | one of the two, picked by a test such as `D3>0` |
 | `COUNTIF(range, test)` | how many cells in the range pass the test |
+| `TODAY()` | today's date |
 | `SUMIF(range, test, range to add)` | the total of the cells to add whose partner in the first range passes |
 
 `SUM`, `AVERAGE`, `MIN`, `MAX` and `COUNT` skip words and blank cells in a
@@ -144,6 +145,12 @@ over a rate of `5%` shows `6%`, but money comes first: `=£200*5%` shows
 share of plain numbers as a percentage, multiply it by `100%`:
 `=B2/B9*100%`. Percentages with up to two decimal places are shown in full,
 such as `2.25%`; others are rounded to one place, such as `49.8%`.
+
+`TODAY()` is the date on the computer working the sheet out, in its own
+time zone, so the sheet shows different figures on different days. To work
+it out as of another day, such as the AGM, give that date:
+`ruled --today 2026-10-15 rents.csv`. For a payment not made yet, days
+overdue up to today is `=IF(C2="",TODAY()-B2,C2-B2)`.
 
 One date taken from another gives the days between them, so with the due
 date in B2 and the day paid in C2, `=C2-B2` is the days late (negative if

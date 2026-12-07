@@ -148,6 +148,83 @@ fn agm_report_by_plot_size() {
     assert_eq!(code, 0, "{out}");
 }
 
+const OVERDUE: &str = "Tenant,Due,Paid,Days late\n\
+    A. Okafor,2026-10-01,2026-10-08,=IF(C2=\"\",TODAY()-B2,C2-B2)\n\
+    M. Byrne,2026-10-01,,=IF(C3=\"\",TODAY()-B3,C3-B3)\n\
+    Today,=TODAY()\n";
+
+#[test]
+fn days_overdue_up_to_a_chosen_today() {
+    for args in [
+        ["--today", "2026-10-15", "-"].as_slice(),
+        ["-", "--today=2026-10-15"].as_slice(),
+    ] {
+        let (out, err, code) = ruled(args, OVERDUE);
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        assert!(
+            out.contains("2 │ A. Okafor │ 2026-10-01 │ 2026-10-08 │         7"),
+            "{out}"
+        );
+        assert!(
+            out.contains("3 │ M. Byrne  │ 2026-10-01 │            │        14"),
+            "{out}"
+        );
+        assert!(out.contains("4 │ Today     │ 2026-10-15"), "{out}");
+    }
+    for (args, message) in [
+        (
+            ["--today", "15/10/2026", "-"].as_slice(),
+            "ruled: --today needs a date such as 2026-10-15, not '15/10/2026'",
+        ),
+        (
+            ["-", "--today"].as_slice(),
+            "ruled: --today needs a date such as 2026-10-15\n",
+        ),
+    ] {
+        let (_, err, code) = ruled(args, "");
+        assert_eq!(code, 2);
+        assert!(err.starts_with(message), "{err}");
+    }
+}
+
+/// The date TODAY() gives with the time zone set to `tz`.
+fn today_in(tz: &str) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_ruled"))
+        .args(["-"])
+        .env("TZ", tz)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            child.stdin.take().unwrap().write_all(b"=TODAY()\n")?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    out.lines()
+        .last()
+        .unwrap()
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn today_is_the_local_date() {
+    // Fourteen hours ahead of Greenwich and twelve behind are always on
+    // different dates, with Greenwich's date in between.
+    let (ahead, utc, behind) = (
+        today_in("AHEAD-14"),
+        today_in("UTC0"),
+        today_in("BEHIND+12"),
+    );
+    assert!(ahead > behind, "{ahead} {behind}");
+    assert!(behind <= utc && utc <= ahead, "{behind} {utc} {ahead}");
+    assert_eq!(utc.len(), "2026-10-15".len(), "{utc}");
+}
+
 const RENT_ROLL: &str = "Plot,Tenant,Address,Notes,Due,Paid
 \"1\",Alexandra Featherstonehaugh,14 Orchard Close,Paid by standing order,25,25
 2A,J. Okafor,3 The Rise,,12.5,10
@@ -328,7 +405,7 @@ fn missing_file() {
 fn usage() {
     let (out, _, code) = ruled(&["--help"], "");
     assert_eq!(code, 0);
-    assert!(out.contains("Usage: ruled [--width N] FILE.csv"));
+    assert!(out.contains("Usage: ruled [--width N] [--today DATE] FILE.csv"));
     let (_, err, code) = ruled(&[], "");
     assert_eq!(code, 2);
     assert!(err.contains("Usage"));

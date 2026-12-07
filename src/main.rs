@@ -12,8 +12,10 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 ruled: a spreadsheet that lives in a plain text file
 
-Usage: ruled [--width N] FILE.csv   work out the sheet and print it as a grid
-       ruled [--width N] -          read the sheet from standard input
+Usage: ruled [--width N] [--today DATE] FILE.csv
+                                    work out the sheet and print it as a grid
+       ruled [--width N] [--today DATE] -
+                                    read the sheet from standard input
        ruled check [FILE.csv...]    list broken cells in each sheet
 
 ruled check works out each sheet without printing it, lists every cell
@@ -27,19 +29,27 @@ another. --width N fits it to N characters instead; --width 0 never
 shortens anything. Output to a file or pipe is not shortened unless
 --width is given.
 
-The file is comma-separated text. Each cell holds a number (38.50), words
-(Seed potatoes) or a formula starting with = (=D2+E2, =SUM(D2:D9)).
+--today 2026-10-15 works the sheet out as if that were today's date, for
+TODAY() in formulas. Without it, TODAY() is the date on this computer.
+
+The file is comma-separated text. Each cell holds a number (38.50), money
+(£42.00), a percentage (5%), a date (2026-10-01), words (Seed potatoes) or
+a formula starting with = (=D2+E2, =SUM(D2:D9)).
 Put double quotes around a cell that contains a comma: \"Compost, 2 tonnes\".
 Quotes also make a number into a label: \"3\" lines up with 3A, not with 25.
 
-Formulas can use + - * / ^, brackets, cell references like D2, ranges like
-D2:D9, and the functions SUM, AVERAGE, MIN, MAX, COUNT, ROUND and ABS.
+Formulas can use + - * / ^, comparisons (= <> < <= > >=), brackets, words
+in quotes (\"owes\"), cell references like D2, ranges like D2:D9, and the
+functions SUM, AVERAGE, MIN, MAX, COUNT, ROUND, ABS, IF, SUMIF, COUNTIF and
+TODAY.
 ";
 
 struct Options {
     path: String,
     /// `Some(0)` means no limit.
     width: Option<usize>,
+    /// The date to use for `TODAY()`, if not the computer's.
+    today: Option<i64>,
 }
 
 enum Parsed {
@@ -65,17 +75,29 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
     }
     let mut path = None;
     let mut width = None;
+    let mut today = None;
     while let Some(arg) = args.next() {
-        let width_value = match arg.as_str() {
-            "-h" | "--help" => return Ok(Parsed::Help),
-            "--width" => Some(args.next().ok_or("--width needs a number")?),
-            _ => arg.strip_prefix("--width=").map(String::from),
+        if matches!(arg.as_str(), "-h" | "--help") {
+            return Ok(Parsed::Help);
+        }
+        let mut value_of = |name: &str, needs: &str| -> Result<Option<String>, String> {
+            if arg == name {
+                let value = args.next().ok_or(format!("{name} needs {needs}"))?;
+                Ok(Some(value))
+            } else {
+                Ok(arg.strip_prefix(&format!("{name}=")).map(String::from))
+            }
         };
-        if let Some(value) = width_value {
+        if let Some(value) = value_of("--width", "a number")? {
             let n = value
                 .parse()
                 .map_err(|_| format!("--width needs a number, not '{value}'"))?;
             width = Some(n);
+        } else if let Some(value) = value_of("--today", "a date such as 2026-10-15")? {
+            let day = date::parse(&value).ok_or(format!(
+                "--today needs a date such as 2026-10-15, not '{value}'"
+            ))?;
+            today = Some(day);
         } else if arg.starts_with('-') && arg != "-" {
             return Err(format!("unknown option {arg}"));
         } else if path.replace(arg).is_some() {
@@ -85,7 +107,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
         }
     }
     let path = path.ok_or("which sheet? give a file name, or - for standard input")?;
-    Ok(Parsed::Show(Options { path, width }))
+    Ok(Parsed::Show(Options { path, width, today }))
 }
 
 fn read_sheet(path: &str) -> io::Result<String> {
@@ -251,7 +273,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let values = sheet::Sheet::from_csv(&text).evaluate();
+    let today = options.today.unwrap_or_else(date::today);
+    let values = sheet::Sheet::from_csv(&text).evaluate_on(today);
     // Ignore write errors such as a closed pipe (`ruled accounts.csv | head`).
     let _ = io::stdout().write_all(render::grid(&values, max_width).as_bytes());
     for problem in render::problems(&values) {
