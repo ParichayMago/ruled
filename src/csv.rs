@@ -29,6 +29,9 @@ pub struct Field {
     /// it, counted in characters from the start of the text after any byte
     /// order mark.
     pub start: usize,
+    /// Where it ends, at the comma or line break after it (not counting a
+    /// `\r` before the line break).
+    pub end: usize,
 }
 
 /// The text with any byte order mark taken off, as the positions in
@@ -77,12 +80,18 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
     let mut field = String::new();
     let mut quoted = false;
     let mut in_quotes = false;
-    fn end_field(field: &mut String, quoted: &mut bool, start: usize, row: &mut Vec<Field>) {
+    fn end_field(
+        field: &mut String,
+        quoted: &mut bool,
+        span: (usize, usize),
+        row: &mut Vec<Field>,
+    ) {
         row.push(Field {
             text: std::mem::take(field),
             quoted: std::mem::take(quoted),
             problem: None,
-            start,
+            start: span.0,
+            end: span.1,
         });
     }
     // Where the current field begins.
@@ -109,7 +118,7 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
             in_words = false;
             if let Some((resume, len)) = rewind.take() {
                 field.truncate(len);
-                end_field(&mut field, &mut quoted, field_start, &mut row);
+                end_field(&mut field, &mut quoted, (field_start, resume - 1), &mut row);
                 depth = 0;
                 i = resume;
                 field_start = resume;
@@ -143,6 +152,11 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
                 quoted: true,
                 problem: Some(problem),
                 start: field_start,
+                end: if chars[..end].last() == Some(&'\r') {
+                    end - 1
+                } else {
+                    end
+                },
             });
             rows.push(std::mem::take(&mut row));
             field.clear();
@@ -205,7 +219,7 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
             }
             ',' => {
                 rewind = None;
-                end_field(&mut field, &mut quoted, field_start, &mut row);
+                end_field(&mut field, &mut quoted, (field_start, i - 1), &mut row);
                 field_start = i;
             }
             '\r' if chars.get(i) == Some(&'\n') => {}
@@ -213,7 +227,12 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
                 line += 1;
                 depth = 0;
                 rewind = None;
-                end_field(&mut field, &mut quoted, field_start, &mut row);
+                let end = if chars[..i - 1].last() == Some(&'\r') {
+                    i - 2
+                } else {
+                    i - 1
+                };
+                end_field(&mut field, &mut quoted, (field_start, end), &mut row);
                 rows.push(std::mem::take(&mut row));
                 field_start = i;
             }
@@ -221,7 +240,12 @@ pub fn parse(text: &str) -> Vec<Vec<Field>> {
         }
     }
     if !field.is_empty() || !row.is_empty() || quoted {
-        end_field(&mut field, &mut quoted, field_start, &mut row);
+        end_field(
+            &mut field,
+            &mut quoted,
+            (field_start, chars.len()),
+            &mut row,
+        );
         rows.push(row);
     }
     rows
@@ -240,24 +264,25 @@ mod tests {
     }
 
     #[test]
-    fn remembers_which_fields_were_quoted_and_where_they_start() {
-        let field = |text: &str, quoted, start| Field {
+    fn remembers_which_fields_were_quoted_and_where_they_are() {
+        let field = |text: &str, quoted, start, end| Field {
             text: text.into(),
             quoted,
             problem: None,
             start,
+            end,
         };
         assert_eq!(
             super::parse("1,\"1\", \"2A\" ,\"\",\n\"x\""),
             vec![
                 vec![
-                    field("1", false, 0),
-                    field("1", true, 2),
-                    field("2A ", true, 6),
-                    field("", true, 13),
-                    field("", false, 16)
+                    field("1", false, 0, 1),
+                    field("1", true, 2, 5),
+                    field("2A ", true, 6, 12),
+                    field("", true, 13, 15),
+                    field("", false, 16, 16)
                 ],
-                vec![field("x", true, 17)],
+                vec![field("x", true, 17, 20)],
             ]
         );
     }
@@ -298,6 +323,30 @@ mod tests {
             super::positions(&chars, &super::parse("\"\"\"\"")[0][0]),
             [2]
         );
+    }
+
+    #[test]
+    fn each_field_spans_from_comma_to_comma() {
+        for text in [
+            "a,b\r\n1, 2 \r\n\r\nend",
+            "\u{feff}\"Compost, 2 tonnes\",  \"say \"\"hi\"\"\" ,x\n",
+            "\"=IF(D3>0,\"\"owes\"\",\"\"paid\"\")\",=SUM(A1,A2)\n",
+            "=IF(D3>0,\"owes,paid)\n\"2A\" ,=SUM(D2:D13,=SUM(E2:E13)\r\n",
+            "x,\"Seeds, 2,3\r\n4,5",
+        ] {
+            let body = super::without_bom(text);
+            let chars: Vec<char> = body.chars().collect();
+            let lines: Vec<&str> = body.lines().collect();
+            let rows = super::parse(text);
+            assert_eq!(rows.len(), lines.len(), "{text:?}");
+            for (row, line) in rows.iter().zip(lines) {
+                let spans: Vec<String> = row
+                    .iter()
+                    .map(|f| chars[f.start..f.end].iter().collect())
+                    .collect();
+                assert_eq!(spans.join(","), line, "{text:?}");
+            }
+        }
     }
 
     /// The problem for each field that has one, with its row and column.

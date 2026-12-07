@@ -412,6 +412,9 @@ pub struct Written {
     pub cell: CellRef,
     /// Where its row number is in the formula, counted in characters.
     pub row_digits: std::ops::Range<usize>,
+    /// Whether the row number has a `$` before it, as in `B$5`, so copying
+    /// the formula to another row keeps it.
+    pub row_fixed: bool,
 }
 
 /// A cell or a range, such as `D2` or `D2:D7`, as written in a formula.
@@ -475,6 +478,7 @@ pub fn references(src: &str) -> Vec<Reference> {
                 Some(cell) => Lex::Cell(Written {
                     cell,
                     row_digits: i - digits..i,
+                    row_fixed: chars[i - digits - 1] == '$',
                 }),
                 None => Lex::Other,
             });
@@ -673,7 +677,8 @@ mod tests {
             let chars: Vec<char> = src.chars().collect();
             let show = |w: &Written| {
                 let digits: String = chars[w.row_digits.clone()].iter().collect();
-                format!("{} {digits}", w.cell)
+                let fixed = if w.row_fixed { " fixed" } else { "" };
+                format!("{} {digits}{fixed}", w.cell)
             };
             references(src)
                 .iter()
@@ -684,7 +689,10 @@ mod tests {
                 .collect()
         };
         assert_eq!(found("D2-E2"), ["D2 2", "E2 2"]);
-        assert_eq!(found("SUM($D$2 : d7, F$10)"), ["D2 2 : D7 7", "F10 10"]);
+        assert_eq!(
+            found("SUM($D$2 : d7, F$10, $B3)"),
+            ["D2 2 fixed : D7 7", "F10 10 fixed", "B3 3"]
+        );
         assert_eq!(
             found("SUMIF(C2:C13,\"A1\",D2:D13)+LOG10 (A3)+1e3+2A4"),
             ["C2 2 : C13 13", "D2 2 : D13 13", "A3 3", "A4 4"]

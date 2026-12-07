@@ -488,3 +488,65 @@ fn insert_needs_a_sheet_and_a_row_in_it() {
          which has 6 rows; the new row can be 1 to 7\n"
     );
 }
+
+#[test]
+fn fill_copies_formulas_into_the_file_from_the_cells_above() {
+    let dir = std::env::temp_dir().join(format!("ruled-test-{}-fill", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("rents.csv");
+    let sheet = RENTS.replace("\"4\",£21.00,,=B5-C5", "\"4\",£21.00,,");
+    std::fs::write(&path, sheet).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ruled"))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            String::from_utf8(out.stdout).unwrap(),
+            String::from_utf8(out.stderr).unwrap(),
+            out.status.code().unwrap(),
+        )
+    };
+    let path_str = path.to_str().unwrap();
+    let (out, err, code) = run(&["fill", path_str, "D5"]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(
+        out,
+        format!("Filled 1 cell in {path_str} from the formulas above them.\n")
+    );
+    let (out, _, code) = run(&["fill", path_str, "D3:D5"]);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("Filled 3 cells in "), "{out}");
+    let (_, err, code) = run(&["fill", path_str, "C5"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        err,
+        format!("ruled: can't fill {path_str}: there's no formula in C4 to copy into C5\n")
+    );
+    let after = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(after, RENTS);
+}
+
+#[test]
+fn fill_from_standard_input_says_what_it_replaced() {
+    let sheet = "Due\n=A1\n=A1\n=A1\n";
+    let (out, err, code) = ruled(&["fill", "-", "A3:A4"], sheet);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "Due\n=A1\n=A2\n=A3\n");
+    assert_eq!(
+        err,
+        "Filled 2 cells in the sheet from the formulas above them, \
+         replacing 2 formulas that were there.\n"
+    );
+    let (_, err, code) = ruled(&["fill", "-", "A3:"], sheet);
+    assert_eq!(code, 2);
+    assert!(err.starts_with("ruled: 'A3:' isn't a cell"), "{err}");
+    let (_, err, code) = ruled(&["fill", "-"], sheet);
+    assert_eq!(code, 2);
+    assert!(
+        err.starts_with("ruled: fill needs a sheet and the cells"),
+        "{err}"
+    );
+}

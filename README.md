@@ -76,10 +76,10 @@ The old row 5 and every row below it move down one, and every formula still
 uses the same cells as before, wherever it is in the sheet: `=B5-C5` on the
 old row 5 becomes `=B6-C6`, and `=IF(D9>0,…)` becomes `=IF(D10>0,…)`. A
 range the new row lands inside grows to cover it, so the totals
-`=SUM(C2:C9)` become `=SUM(C2:C10)`. `$` signs make no difference. The new
-row is blank, so type its cells in, including formulas such as its own
-`=B5-C5`. Nothing else in the file changes: quotes, spaces and line endings
-stay as they were written.
+`=SUM(C2:C9)` become `=SUM(C2:C10)`. `$` signs make no difference here.
+Nothing else in the file changes: quotes, spaces and line endings stay as
+they were written. The new row is blank: type in its figures, then give it
+the formulas from the row above with `ruled fill rents.csv 5` (see below).
 
 A range only grows when the new row is inside it. A row put in just above a
 range's first row or just below its last row is outside it, so the command
@@ -101,6 +101,34 @@ put the row in above the last plot and move that plot's line down.
 The row can be anywhere from 1 to one past the last row. With `-` for the
 file, as in `ruled insert - 5`, it reads the sheet from standard input and
 writes the new one to standard output.
+
+## Copying formulas down
+
+`ruled fill` copies a formula from the cell above, with its row numbers
+moved down to the new row, so you don't type the same formula again:
+
+```
+$ ruled fill rents.csv F6
+Filled 1 cell in rents.csv from the formulas above them.
+```
+
+If F5 is `=D5+E5`, F6 becomes `=D6+E6`. As in other spreadsheet programs, a
+`$` before a row number keeps it, so a share of the total, `=B5/B$12`,
+becomes `=B6/B$12`. You can say which cells to fill in three ways, and give
+several at once:
+
+- a cell, `F6`, filled from F5;
+- a stretch of a column, `F6:F20`, filled from F5 down, or a block such as
+  `F6:I20`, where each column is filled from its own cell above;
+- a row number, `6`, which copies every formula in row 5 into row 6, the
+  quickest way to finish a row added with `ruled insert`.
+
+Only blank cells and cells with a formula are filled, so nothing you've
+typed is written over: if a cell in the way holds a figure or words, or the
+cell above it has no formula, it says so and leaves the file alone. A
+formula in the way is replaced, and the message says how many were. As with
+`insert`, nothing else in the file changes, and `ruled fill - 6` reads the
+sheet from standard input and writes the new one to standard output.
 
 ## Building
 

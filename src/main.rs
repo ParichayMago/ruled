@@ -2,6 +2,7 @@ mod criteria;
 mod csv;
 mod date;
 mod decimal;
+mod fill;
 mod formula;
 mod insert;
 mod render;
@@ -19,6 +20,7 @@ Usage: ruled [--width N] [--today DATE] FILE.csv
                                     read the sheet from standard input
        ruled check [FILE.csv...]    list broken cells in each sheet
        ruled insert FILE.csv ROW    add a blank row, moving formulas to follow
+       ruled fill FILE.csv CELLS... copy formulas down from the cells above
 
 ruled check works out each sheet without printing it, lists every cell
 whose formula went wrong, and exits with status 1 if there are any (or a
@@ -32,6 +34,13 @@ inside grows to cover it: =SUM(D2:D9) becomes =SUM(D2:D10). The rest of
 the file is left as it was. It also points out formulas that may need a
 look, such as a total that stops just above the new row. With - for the
 file, it reads standard input and writes the new sheet to standard output.
+
+ruled fill rents.csv F6 copies the formula in F5 into F6 with its row
+numbers moved down, so =D5+E5 becomes =D6+E6. A $ keeps a row number as it
+is: =B5/B$12 becomes =B6/B$12. ruled fill rents.csv F6:F20 fills down a
+stretch of a column, and ruled fill rents.csv 6 copies every formula in
+row 5 into row 6. Only blank cells and formulas are filled, so figures
+you've typed are never written over. - works as it does for insert.
 
 In a terminal the grid fits the window: long words are shortened with …,
 and if that isn't enough the columns are printed in parts, one under
@@ -67,6 +76,8 @@ enum Parsed {
     Check(Vec<String>),
     /// A sheet and the row to put in, counted from zero.
     Insert(String, usize),
+    /// A sheet and the cells to fill from the cells above them.
+    Fill(String, Vec<fill::Target>),
     Help,
 }
 
@@ -85,7 +96,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
         }
         return Ok(Parsed::Check(paths));
     }
-    if args.peek().map(String::as_str) == Some("insert") {
+    let command = args.peek().cloned();
+    if matches!(command.as_deref(), Some("insert" | "fill")) {
         args.next();
         let mut plain = Vec::new();
         for arg in args {
@@ -95,6 +107,24 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                 _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
                 _ => plain.push(arg),
             }
+        }
+        if command.as_deref() == Some("fill") {
+            if plain.len() < 2 {
+                return Err(
+                    "fill needs a sheet and the cells to fill, such as: ruled fill rents.csv F6"
+                        .into(),
+                );
+            }
+            let path = plain.remove(0);
+            let targets = plain
+                .iter()
+                .map(|t| {
+                    fill::Target::parse(t).ok_or(format!(
+                        "'{t}' isn't a cell such as F6, a stretch such as F6:F20, or a row number"
+                    ))
+                })
+                .collect::<Result<_, _>>()?;
+            return Ok(Parsed::Fill(path, targets));
         }
         let [path, row] = <[String; 2]>::try_from(plain).map_err(|_| {
             "insert needs a sheet and a row number, such as: ruled insert rents.csv 5"
@@ -235,7 +265,14 @@ fn check(mut paths: Vec<String>) -> ExitCode {
     }
 }
 
-fn insert(path: &str, row: usize) -> ExitCode {
+/// Reads a sheet, changes it with `change`, and writes it back. `change`
+/// is given the text and a name for the sheet, and gives the new text and a
+/// report. For `-` the new sheet goes to standard output and the report to
+/// standard error; otherwise the report goes to standard output.
+fn edit_sheet(
+    path: &str,
+    change: impl FnOnce(&str, &str) -> Result<(String, String), String>,
+) -> ExitCode {
     let text = match read_sheet(path) {
         Ok(text) => text,
         Err(e) => {
@@ -244,36 +281,64 @@ fn insert(path: &str, row: usize) -> ExitCode {
         }
     };
     let name = if path == "-" { "the sheet" } else { path };
-    let inserted = match insert::insert_row(&text, row) {
-        Ok(inserted) => inserted,
+    let (new_text, report) = match change(&text, name) {
+        Ok(changed) => changed,
         Err(message) => {
-            eprintln!("ruled: can't insert a row in {name}: {message}");
+            eprintln!("ruled: {message}");
             return ExitCode::FAILURE;
         }
     };
-    let mut report = format!(
-        "Added a blank row {} to {}; {} changed to follow.\n",
-        row + 1,
-        name,
-        count(inserted.changed, "formula", "formulas"),
-    );
-    if !inserted.notes.is_empty() {
-        report.push_str("Worth a look:\n");
-        for note in &inserted.notes {
-            report.push_str(&format!("  {note}\n"));
-        }
-    }
     if path == "-" {
-        let _ = io::stdout().write_all(inserted.text.as_bytes());
+        let _ = io::stdout().write_all(new_text.as_bytes());
         eprint!("{report}");
     } else {
-        if let Err(e) = std::fs::write(path, &inserted.text) {
+        if let Err(e) = std::fs::write(path, &new_text) {
             eprintln!("ruled: can't write {path}: {e}");
             return ExitCode::FAILURE;
         }
         let _ = io::stdout().write_all(report.as_bytes());
     }
     ExitCode::SUCCESS
+}
+
+fn insert(path: &str, row: usize) -> ExitCode {
+    edit_sheet(path, |text, name| {
+        let inserted = insert::insert_row(text, row)
+            .map_err(|message| format!("can't insert a row in {name}: {message}"))?;
+        let mut report = format!(
+            "Added a blank row {} to {}; {} changed to follow.\n",
+            row + 1,
+            name,
+            count(inserted.changed, "formula", "formulas"),
+        );
+        if !inserted.notes.is_empty() {
+            report.push_str("Worth a look:\n");
+            for note in &inserted.notes {
+                report.push_str(&format!("  {note}\n"));
+            }
+        }
+        Ok((inserted.text, report))
+    })
+}
+
+fn fill(path: &str, targets: &[fill::Target]) -> ExitCode {
+    edit_sheet(path, |text, name| {
+        let filled =
+            fill::fill(text, targets).map_err(|message| format!("can't fill {name}: {message}"))?;
+        let mut report = format!(
+            "Filled {} in {name} from the formulas above them",
+            count(filled.filled, "cell", "cells")
+        );
+        if filled.replaced > 0 {
+            report.push_str(&format!(
+                ", replacing {} that {} there",
+                count(filled.replaced, "formula", "formulas"),
+                if filled.replaced == 1 { "was" } else { "were" }
+            ));
+        }
+        report.push_str(".\n");
+        Ok((filled.text, report))
+    })
 }
 
 /// The width of the terminal standard output goes to, if it is one.
@@ -321,6 +386,7 @@ fn main() -> ExitCode {
         Ok(Parsed::Show(options)) => options,
         Ok(Parsed::Check(paths)) => return check(paths),
         Ok(Parsed::Insert(path, row)) => return insert(&path, row),
+        Ok(Parsed::Fill(path, targets)) => return fill(&path, &targets),
         Ok(Parsed::Help) => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
