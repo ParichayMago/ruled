@@ -22,7 +22,9 @@ Usage: ruled [--width N] [--today DATE] FILE.csv
        ruled insert FILE.csv ROW|COLUMN
                                     add a blank row or column, moving formulas
                                     to follow
-       ruled fill FILE.csv CELLS... copy formulas down from the cells above
+       ruled fill [--right] FILE.csv CELLS...
+                                    copy formulas down from the cells above,
+                                    or right from the cells on the left
        ruled delete FILE.csv ROW|COLUMN
                                     take out a row or column, closing up the
                                     formulas
@@ -49,6 +51,10 @@ is: =B5/B$12 becomes =B6/B$12. ruled fill rents.csv F6:F20 fills down a
 stretch of a column, and ruled fill rents.csv 6 copies every formula in
 row 5 into row 6. Only blank cells and formulas are filled, so figures
 you've typed are never written over. - works as it does for insert.
+--right copies from the cell on the left instead, with the column letters
+following: ruled fill --right budget.csv C8:C9 copies =SUM(B2:B7) in B8
+into C8 as =SUM(C2:C7). A column letter, as in ruled fill budget.csv C,
+copies every formula in column B into column C.
 
 ruled delete rents.csv 7 takes out row 7, moving the rows below it up one
 and their formulas with them, so =B8-C8 becomes =B7-C7 and =SUM(D2:D9)
@@ -97,7 +103,7 @@ enum Parsed {
     /// A sheet and the row or column to take out, counted from zero.
     Delete(String, formula::Axis, usize),
     /// A sheet and the cells to fill from the cells above them.
-    Fill(String, Vec<fill::Target>),
+    Fill(String, Vec<fill::Target>, formula::Axis),
     Help,
 }
 
@@ -120,9 +126,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
     if matches!(command.as_deref(), Some("insert" | "fill" | "delete")) {
         args.next();
         let mut plain = Vec::new();
+        let mut right = false;
         for arg in args {
             match arg.as_str() {
                 "-h" | "--help" => return Ok(Parsed::Help),
+                "--right" if command.as_deref() == Some("fill") => right = true,
                 "-" => plain.push(arg),
                 _ if arg.starts_with('-') => return Err(format!("unknown option {arg}")),
                 _ => plain.push(arg),
@@ -136,15 +144,23 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Parsed, String> 
                 );
             }
             let path = plain.remove(0);
-            let targets = plain
+            let targets: Vec<fill::Target> = plain
                 .iter()
                 .map(|t| {
                     fill::Target::parse(t).ok_or(format!(
-                        "'{t}' isn't a cell such as F6, a stretch such as F6:F20, or a row number"
+                        "'{t}' isn't a cell such as F6, a stretch such as F6:F20, a row \
+                         number or a column letter"
                     ))
                 })
                 .collect::<Result<_, _>>()?;
-            return Ok(Parsed::Fill(path, targets));
+            // A column letter can only be filled from the left.
+            let right = right || targets.iter().any(|t| matches!(t, fill::Target::Column(_)));
+            let axis = if right {
+                formula::Axis::Col
+            } else {
+                formula::Axis::Row
+            };
+            return Ok(Parsed::Fill(path, targets, axis));
         }
         let (name, doing) = match command.as_deref() {
             Some("insert") => ("insert", "insert"),
@@ -398,13 +414,17 @@ fn delete(path: &str, axis: formula::Axis, at: usize) -> ExitCode {
     })
 }
 
-fn fill(path: &str, targets: &[fill::Target]) -> ExitCode {
+fn fill(path: &str, targets: &[fill::Target], axis: formula::Axis) -> ExitCode {
     edit_sheet(path, |text, name| {
-        let filled =
-            fill::fill(text, targets).map_err(|message| format!("can't fill {name}: {message}"))?;
+        let filled = fill::fill(text, targets, axis)
+            .map_err(|message| format!("can't fill {name}: {message}"))?;
         let mut report = format!(
-            "Filled {} in {name} from the formulas above them",
-            count(filled.filled, "cell", "cells")
+            "Filled {} in {name} from the formulas {}",
+            count(filled.filled, "cell", "cells"),
+            match axis {
+                formula::Axis::Row => "above them",
+                formula::Axis::Col => "to their left",
+            }
         );
         if filled.replaced > 0 {
             report.push_str(&format!(
@@ -463,7 +483,7 @@ fn main() -> ExitCode {
         Ok(Parsed::Show(options)) => options,
         Ok(Parsed::Check(paths)) => return check(paths),
         Ok(Parsed::Insert(path, axis, at)) => return insert(&path, axis, at),
-        Ok(Parsed::Fill(path, targets)) => return fill(&path, &targets),
+        Ok(Parsed::Fill(path, targets, axis)) => return fill(&path, &targets, axis),
         Ok(Parsed::Delete(path, axis, at)) => return delete(&path, axis, at),
         Ok(Parsed::Help) => {
             print!("{USAGE}");

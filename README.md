@@ -102,7 +102,7 @@ The row can be anywhere from 1 to one past the last row. With `-` for the
 file, as in `ruled insert - 5`, it reads the sheet from standard input and
 writes the new one to standard output.
 
-## Copying formulas down
+## Copying formulas down or across
 
 `ruled fill` copies a formula from the cell above, with its row numbers
 moved down to the new row, so you don't type the same formula again:
@@ -129,6 +129,22 @@ cell above it has no formula, it says so and leaves the file alone. A
 formula in the way is replaced, and the message says how many were. As with
 `insert`, nothing else in the file changes, and `ruled fill - 6` reads the
 sheet from standard input and writes the new one to standard output.
+
+To copy from the cell on the left instead, as for a new month in a budget
+laid out by column, add `--right`. The column letters follow, so B8's
+`=SUM(B3:B7)` becomes `=SUM(C3:C7)` in C8:
+
+```
+$ ruled fill budget.csv C8:C9 --right
+Filled 2 cells in budget.csv from the formulas to their left.
+```
+
+A stretch or block is filled from the left in turn, so `D9:H9 --right`
+copies C9 along the row, and a `$` keeps a column as it is. A column
+letter on its own, as in `ruled fill budget.csv C`, copies every formula in
+column B into column C, without needing `--right`; a row number is only
+for copying down. If you fill a cell without `--right` and there's no
+formula above it but there is one on its left, the message says so.
 
 ## Taking a row out
 
@@ -208,7 +224,9 @@ inside grows, so `=SUM(B2:F2)` becomes `=SUM(B2:G2)`. Each row gets an
 empty cell in column E, apart from rows that end before it, which have no
 cells to move. Type the heading and deposits in, then add the new column to
 Due's formula, as the note above suggests: `ruled fill rents.csv F3:F5`
-copies a changed `F2` down the column.
+copies a changed `F2` down the column. For a sheet laid out by column, such
+as a budget with a column for each month, `ruled fill budget.csv C` gives
+a new month column C the formulas from column B.
 
 `ruled delete rents.csv E` takes column E out, moving the columns to its
 right one column left and shrinking ranges across it. It shows the

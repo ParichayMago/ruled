@@ -677,3 +677,32 @@ fn insert_and_delete_take_a_column_letter() {
          Change that formula so it doesn't use column B, then take the column out.\n"
     );
 }
+
+#[test]
+fn fill_right_copies_from_the_cell_on_the_left() {
+    let budget = "Line,Jan,Feb\nIncome,400,420\nOut,150,160\nLeft over,=B2-B3,\n";
+    let (_, err, code) = ruled(&["fill", "-", "C4"], budget);
+    assert_eq!(code, 1);
+    assert_eq!(
+        err,
+        "ruled: can't fill the sheet: there's no formula in C3 to copy into C4; \
+         to copy B4 from the left, add --right\n"
+    );
+    let filled = "Line,Jan,Feb\nIncome,400,420\nOut,150,160\nLeft over,=B2-B3,=C2-C3\n";
+    for args in [
+        ["fill", "--right", "-", "C4"],
+        ["fill", "-", "C4", "--right"],
+    ] {
+        let (out, err, code) = ruled(&args, budget);
+        assert_eq!((code, out.as_str()), (0, filled), "{err}");
+        assert_eq!(
+            err,
+            "Filled 1 cell in the sheet from the formulas to their left.\n"
+        );
+    }
+    let (out, _, code) = ruled(&["fill", "-", "C"], budget);
+    assert_eq!((code, out.as_str()), (0, filled));
+    let (_, err, code) = ruled(&["insert", "--right", "-", "C"], budget);
+    assert_eq!(code, 2);
+    assert!(err.starts_with("ruled: unknown option --right"), "{err}");
+}

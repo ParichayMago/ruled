@@ -1,28 +1,36 @@
-//! Copying formulas down from the cell above, with their row numbers
-//! following, so `=D5+E5` copied into row 6 is `=D6+E6`. As in other
-//! spreadsheets, a `$` before a row number keeps it, so `=B6/B$12` stays
-//! on row 12. Only the cells filled in change in the file.
+//! Copying formulas down from the cell above, or right from the cell on
+//! the left, with their row numbers or column letters following, so
+//! `=D5+E5` copied into row 6 is `=D6+E6`, and `=SUM(B2:B7)` copied into
+//! column C is `=SUM(C2:C7)`. As in other spreadsheets, a `$` keeps a row or
+//! column, so `=B6/B$12` stays on row 12. Only the cells filled in change in
+//! the file.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::csv::{self, Field};
 use crate::formula::{self, Axis, CellRef};
 
-/// Cells to fill, each from the cell above it.
+/// Cells to fill.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
     /// A cell, or a block of cells such as `F6:F20`, from its corners.
     Cells(CellRef, CellRef),
     /// Every cell of a row, counted from zero, under a formula.
     Row(usize),
+    /// Every cell of a column, counted from zero, to the right of a formula.
+    Column(usize),
 }
 
 impl Target {
-    /// Reads `F6`, `F6:F20` or a row number such as `6`.
+    /// Reads `F6`, `F6:F20`, a row number such as `6` or a column letter
+    /// such as `C`.
     pub fn parse(s: &str) -> Option<Target> {
         if s.chars().all(|c| c.is_ascii_digit()) {
             let row: usize = s.parse().ok()?;
             return row.checked_sub(1).map(Target::Row);
+        }
+        if s.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Some(Target::Column(CellRef::parse(&format!("{s}1"))?.col));
         }
         let (first, last) = s.split_once(':').unwrap_or((s, s));
         Some(Target::Cells(CellRef::parse(first)?, CellRef::parse(last)?))
@@ -38,42 +46,96 @@ pub struct Filled {
     pub replaced: usize,
 }
 
-/// Fills each target cell with the formula in the cell above it, moved
-/// down a row. Cells are filled from the top down, so in `F6:F20` each one
-/// gets the formula that was just put in the cell above it. A cell can only
-/// be filled if it's blank or holds a formula, so typed figures are never
-/// lost.
-pub fn fill(text: &str, targets: &[Target]) -> Result<Filled, String> {
+/// The cell `minor` cells along the line `major`: down column `major` when
+/// copying right, along row `major` when copying down.
+fn cell_at(axis: Axis, major: usize, minor: usize) -> CellRef {
+    CellRef {
+        col: minor,
+        row: major,
+    }
+    .with(axis, major)
+    .with(other(axis), minor)
+}
+
+fn other(axis: Axis) -> Axis {
+    match axis {
+        Axis::Row => Axis::Col,
+        Axis::Col => Axis::Row,
+    }
+}
+
+/// Fills each target cell with the formula in the cell before it, moved on
+/// one: with `Axis::Row` from the cell above, moved down a row, and with
+/// `Axis::Col` from the cell on the left, moved right a column. Cells are
+/// filled in order, so in `F6:F20` each one gets the formula that was just
+/// put in the cell above it. A cell can only be filled if it's blank or
+/// holds a formula, so typed figures are never lost.
+///
+/// A row number is only for copying down, and a column letter only for
+/// copying right.
+pub fn fill(text: &str, targets: &[Target], axis: Axis) -> Result<Filled, String> {
     let body = csv::without_bom(text);
     let chars: Vec<char> = body.chars().collect();
     let rows = csv::parse(text);
+    let (word, before) = match axis {
+        Axis::Row => ("row", "above"),
+        Axis::Col => ("column", "to the left of"),
+    };
 
+    // For each row (copying down) or column (copying right), in order, the
+    // cells in it to fill.
     let mut cells: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    let mut whole_rows = BTreeSet::new();
+    let mut whole = BTreeSet::new();
     for target in targets {
-        match *target {
-            Target::Cells(a, b) => {
-                let (top, bottom) = (a.row.min(b.row), a.row.max(b.row));
-                if top == 0 {
-                    let corner = CellRef {
-                        col: a.col.min(b.col),
-                        row: 0,
-                    };
-                    return Err(format!(
-                        "{corner} is on row 1, so there's no cell above it to copy"
-                    ));
+        match (target, axis) {
+            (&Target::Cells(a, b), _) => {
+                let (first, last) = (
+                    a.along(axis).min(b.along(axis)),
+                    a.along(axis).max(b.along(axis)),
+                );
+                let side = other(axis);
+                let (from, to) = (
+                    a.along(side).min(b.along(side)),
+                    a.along(side).max(b.along(side)),
+                );
+                if first == 0 {
+                    let corner = cell_at(axis, 0, from);
+                    return Err(match axis {
+                        Axis::Row => {
+                            format!("{corner} is on row 1, so there's no cell above it to copy")
+                        }
+                        Axis::Col => format!(
+                            "{corner} is in column A, so there's no cell to its left to copy"
+                        ),
+                    });
                 }
-                for row in top..=bottom {
-                    cells
-                        .entry(row)
-                        .or_default()
-                        .extend(a.col.min(b.col)..=a.col.max(b.col));
+                for major in first..=last {
+                    cells.entry(major).or_default().extend(from..=to);
                 }
             }
-            Target::Row(0) => return Err("row 1 has no row above it to copy".into()),
-            Target::Row(row) => {
-                whole_rows.insert(row);
+            (&Target::Row(row), Axis::Row) | (&Target::Column(row), Axis::Col) => {
+                if row == 0 {
+                    return Err(format!(
+                        "{word} {} has no {word} {before} it to copy",
+                        axis.name(0)
+                    ));
+                }
+                whole.insert(row);
                 cells.entry(row).or_default();
+            }
+            (Target::Row(row), Axis::Col) => {
+                return Err(format!(
+                    "a row number fills from the row above, so row {} can't be copied from \
+                     the left; give its cells, such as C{0}:H{0}",
+                    row + 1
+                ))
+            }
+            (Target::Column(col), Axis::Row) => {
+                return Err(format!(
+                    "a column letter fills from the column to the left, so column {} can't \
+                     be copied from above; give its cells, such as {0}2:{0}9",
+                    Axis::Col.name(*col)
+                ))
             }
         }
     }
@@ -81,55 +143,69 @@ pub fn fill(text: &str, targets: &[Target]) -> Result<Filled, String> {
     // The formulas filled in so far, and whether to write them in quotes.
     let mut new: HashMap<CellRef, (String, bool)> = HashMap::new();
     let mut replaced = 0;
-    for (&row, cols) in &cells {
-        let Some(fields) = rows.get(row) else {
-            return Err(format!(
-                "row {} is past the end of the sheet, which has {}; \
-                 add it first with ruled insert",
-                row + 1,
-                plural(rows.len(), "row", "rows"),
-            ));
-        };
-        if fields.iter().any(|f| f.problem.is_some()) {
-            return Err(format!(
-                "row {} has a quote that doesn't close, so its cells can't be filled",
-                row + 1
-            ));
-        }
-        let above = row - 1;
-        let source = |new: &HashMap<CellRef, (String, bool)>, col| {
-            formula_in(&rows[above], new, CellRef { col, row: above })
-        };
-        let mut cols = cols.clone();
-        if whole_rows.contains(&row) {
-            let width = rows[above].len().max(
-                new.keys()
-                    .filter(|c| c.row == above)
-                    .map(|c| c.col + 1)
-                    .max()
-                    .unwrap_or(0),
-            );
-            for col in 0..width {
-                if source(&new, col)?.is_some() {
-                    cols.insert(col);
+    let source = |new: &HashMap<CellRef, (String, bool)>, cell: CellRef| {
+        let source = cell.with(axis, cell.along(axis) - 1);
+        let fields = rows.get(source.row).map_or(&[][..], Vec::as_slice);
+        formula_in(fields, new, source).map(|f| (source, f))
+    };
+    for (&major, minors) in &cells {
+        let mut minors = minors.clone();
+        if whole.contains(&major) {
+            let width = match axis {
+                Axis::Row => rows[major - 1].len().max(
+                    new.keys()
+                        .filter(|c| c.row == major - 1)
+                        .map(|c| c.col + 1)
+                        .max()
+                        .unwrap_or(0),
+                ),
+                Axis::Col => rows.len(),
+            };
+            for minor in 0..width {
+                if source(&new, cell_at(axis, major, minor))?.1.is_some() {
+                    minors.insert(minor);
                 }
             }
-            if cols.is_empty() {
+            if minors.is_empty() {
                 return Err(format!(
-                    "row {} has no formulas to copy into row {}",
-                    row,
-                    row + 1
+                    "{word} {} has no formulas to copy into {word} {}",
+                    axis.name(major - 1),
+                    axis.name(major)
                 ));
             }
         }
-        for col in cols {
-            let cell = CellRef { col, row };
-            let above = CellRef { col, row: above };
-            let Some((formula, quoted)) = source(&new, col)? else {
-                return Err(format!("there's no formula in {above} to copy into {cell}"));
+        for minor in minors {
+            let cell = cell_at(axis, major, minor);
+            let Some(fields) = rows.get(cell.row) else {
+                return Err(format!(
+                    "row {} is past the end of the sheet, which has {}; \
+                     add it first with ruled insert",
+                    cell.row + 1,
+                    plural(rows.len(), "row", "rows"),
+                ));
             };
-            let formula = formula::moved_on(&formula, Axis::Row);
-            let was = fields.get(col).map_or("", |f| f.text.trim());
+            if fields.iter().any(|f| f.problem.is_some()) {
+                return Err(format!(
+                    "row {} has a quote that doesn't close, so its cells can't be filled",
+                    cell.row + 1
+                ));
+            }
+            let (from, found) = source(&new, cell)?;
+            let Some((formula, quoted)) = found else {
+                let mut message = format!("there's no formula in {from} to copy into {cell}");
+                if axis == Axis::Row && cell.col > 0 {
+                    let left = CellRef {
+                        col: cell.col - 1,
+                        ..cell
+                    };
+                    if formula_in(fields, &new, left)?.is_some() {
+                        message.push_str(&format!("; to copy {left} from the left, add --right"));
+                    }
+                }
+                return Err(message);
+            };
+            let formula = formula::moved_on(&formula, axis);
+            let was = fields.get(cell.col).map_or("", |f| f.text.trim());
             if !was.is_empty() && !was.starts_with('=') {
                 return Err(format!(
                     "{cell} holds {was}; only blank cells and formulas can be filled"
@@ -229,7 +305,7 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{fill, Target};
-    use crate::formula::CellRef;
+    use crate::formula::{Axis, CellRef};
 
     const RENTS: &str = "Plot,Rent,Paid,Due,Status,Share\n\
                          \"1\",£42.00,£42.00,=B2-C2,\"=IF(D2>0,\"\"owes\"\",\"\"paid\"\")\",=B2/B$7\n\
@@ -241,7 +317,7 @@ mod tests {
 
     fn fill_in(text: &str, targets: &[&str]) -> Result<String, String> {
         let targets: Vec<Target> = targets.iter().map(|t| Target::parse(t).unwrap()).collect();
-        fill(text, &targets).map(|f| f.text)
+        fill(text, &targets, Axis::Row).map(|f| f.text)
     }
 
     fn line(text: &str, row: usize) -> String {
@@ -260,7 +336,8 @@ mod tests {
             Some(Target::Cells(cell("F6"), cell("H20")))
         );
         assert_eq!(Target::parse("6"), Some(Target::Row(5)));
-        for bad in ["0", "F6:", "F", "", "6:8"] {
+        assert_eq!(Target::parse("c"), Some(Target::Column(2)));
+        for bad in ["0", "F6:", "", "6:8", "F6-"] {
             assert_eq!(Target::parse(bad), None, "{bad}");
         }
     }
@@ -301,7 +378,7 @@ mod tests {
     #[test]
     fn fills_a_stretch_of_a_column_from_the_top() {
         let text = "n,total\n1,=SUM(A$2:A2)\n2\n3,=A4*2\n4,\r\n";
-        let filled = fill(text, &[Target::parse("B3:B5").unwrap()]).unwrap();
+        let filled = fill(text, &[Target::parse("B3:B5").unwrap()], Axis::Row).unwrap();
         assert_eq!(
             filled.text,
             "n,total\n1,=SUM(A$2:A2)\n2,=SUM(A$2:A3)\n3,=SUM(A$2:A4)\n4,=SUM(A$2:A5)\r\n"
@@ -318,7 +395,7 @@ mod tests {
     fn never_writes_over_figures_and_needs_a_formula_above() {
         assert_eq!(
             fill_in(RENTS, &["E5"]).unwrap_err(),
-            "there's no formula in E4 to copy into E5"
+            "there's no formula in E4 to copy into E5; to copy D5 from the left, add --right"
         );
         assert_eq!(
             fill_in(RENTS, &["D4:E5"]).unwrap_err(),
@@ -341,7 +418,7 @@ mod tests {
             "a quote in row 1 doesn't close, so B1 can't be read"
         );
         // A formula in the way is replaced.
-        let filled = fill(RENTS, &[Target::parse("D4:D5").unwrap()]).unwrap();
+        let filled = fill(RENTS, &[Target::parse("D4:D5").unwrap()], Axis::Row).unwrap();
         assert_eq!((filled.filled, filled.replaced), (2, 1));
         assert_eq!(line(&filled.text, 5), "3B,£21.00,£5.00,=B5-C5,old");
     }
@@ -359,6 +436,76 @@ mod tests {
         assert_eq!(
             line(&filled, 8),
             "Total,=SUM(B2:B7),=SUM(C2:C7),=SUM(D2:D7)"
+        );
+    }
+
+    const BUDGET: &str = "Line,Jan,Feb\n\
+                          Income,£400.00,£420.00\n\
+                          Rent,£150.00,£150.00\n\
+                          Seeds,£30.00,\n\
+                          Total out,=SUM(B3:B4),=SUM(C3:C4)\n\
+                          Left over,=B2-B5,=C2-C5\n\
+                          Share of rent,=B3/$B$5\n";
+
+    fn fill_right(text: &str, targets: &[&str]) -> Result<String, String> {
+        let targets: Vec<Target> = targets.iter().map(|t| Target::parse(t).unwrap()).collect();
+        fill(text, &targets, Axis::Col).map(|f| f.text)
+    }
+
+    #[test]
+    fn copies_right_from_the_cell_on_the_left() {
+        let with_march = crate::layout::insert(BUDGET, Axis::Col, 3).unwrap().text;
+        let with_march = with_march.replacen("Line,Jan,Feb", "Line,Jan,Feb,Mar", 1);
+        let filled = fill_right(&with_march, &["D5:D6"]).unwrap();
+        assert_eq!(
+            line(&filled, 5),
+            "Total out,=SUM(B3:B4),=SUM(C3:C4),=SUM(D3:D4)"
+        );
+        assert_eq!(line(&filled, 6), "Left over,=B2-B5,=C2-C5,=D2-D5");
+        // A column letter copies every formula in the column to its left,
+        // and a $ keeps its column.
+        let filled = fill_right(BUDGET, &["C"]).unwrap();
+        assert_eq!(line(&filled, 7), "Share of rent,=B3/$B$5,=C3/$B$5");
+        assert_eq!(line(&filled, 5), "Total out,=SUM(B3:B4),=SUM(C3:C4)");
+        // Several columns are filled from the left in turn.
+        let filled = fill_right(BUDGET, &["C7:E7"]).unwrap();
+        assert_eq!(
+            line(&filled, 7),
+            "Share of rent,=B3/$B$5,=C3/$B$5,=D3/$B$5,=E3/$B$5"
+        );
+    }
+
+    #[test]
+    fn copying_right_needs_a_formula_on_the_left() {
+        assert_eq!(
+            fill_right(BUDGET, &["C4"]).unwrap_err(),
+            "there's no formula in B4 to copy into C4"
+        );
+        assert_eq!(
+            fill_right(BUDGET, &["A5"]).unwrap_err(),
+            "A5 is in column A, so there's no cell to its left to copy"
+        );
+        assert_eq!(
+            fill_right(BUDGET, &["A"]).unwrap_err(),
+            "column A has no column to the left of it to copy"
+        );
+        assert_eq!(
+            fill_right(BUDGET, &["B"]).unwrap_err(),
+            "column A has no formulas to copy into column B"
+        );
+        assert_eq!(
+            fill_right(BUDGET, &["C3"]).unwrap_err(),
+            "there's no formula in B3 to copy into C3"
+        );
+        assert_eq!(
+            fill_right(BUDGET, &["6"]).unwrap_err(),
+            "a row number fills from the row above, so row 6 can't be copied from the left; \
+             give its cells, such as C6:H6"
+        );
+        assert_eq!(
+            fill_in(BUDGET, &["C"]).unwrap_err(),
+            "a column letter fills from the column to the left, so column C can't be copied \
+             from above; give its cells, such as C2:C9"
         );
     }
 }
