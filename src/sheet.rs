@@ -18,8 +18,12 @@ pub enum Content {
 }
 
 impl Content {
-    pub fn from_field(field: &str) -> Content {
-        let field = field.trim();
+    /// Reads a cell. Quotes make a cell that looks like a number into a
+    /// label, such as plot `"3"` next to plot `3A`. Quoted formulas are
+    /// still worked out, because CSV writers quote formulas containing commas.
+    pub fn from_field(field: &csv::Field) -> Content {
+        let quoted = field.quoted;
+        let field = field.text.trim();
         if field.is_empty() {
             Content::Empty
         } else if let Some(src) = field.strip_prefix('=') {
@@ -27,7 +31,7 @@ impl Content {
                 source: field.to_string(),
                 parsed: formula::parse(src),
             }
-        } else if let Some(n) = parse_number(field) {
+        } else if let Some(n) = parse_number(field).filter(|_| !quoted) {
             Content::Number(n)
         } else {
             Content::Text(field.to_string())
@@ -121,7 +125,7 @@ impl Sheet {
     pub fn from_csv(text: &str) -> Sheet {
         let rows: Vec<Vec<Content>> = csv::parse(text)
             .iter()
-            .map(|row| row.iter().map(|f| Content::from_field(f)).collect())
+            .map(|row| row.iter().map(Content::from_field).collect())
             .collect();
         let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
         Sheet { rows, cols }
@@ -482,6 +486,22 @@ mod tests {
                 Value::Empty,
                 Value::Text("2026-01-10".into()),
                 Value::Text("inf".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn quotes_make_numbers_into_labels() {
+        let v = eval("\"1\",2A,\" 3 \",\"\",\"=1+1\",=SUM(A1:C1)\n");
+        assert_eq!(
+            v[0],
+            vec![
+                Value::Text("1".into()),
+                Value::Text("2A".into()),
+                Value::Text("3".into()),
+                Value::Empty,
+                num(2.0),
+                num(0.0),
             ]
         );
     }

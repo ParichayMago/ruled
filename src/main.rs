@@ -15,6 +15,7 @@ Usage: ruled FILE.csv     work out the sheet and print it as a grid
 The file is comma-separated text. Each cell holds a number (38.50), words
 (Seed potatoes) or a formula starting with = (=D2+E2, =SUM(D2:D9)).
 Put double quotes around a cell that contains a comma: \"Compost, 2 tonnes\".
+Quotes also make a number into a label: \"3\" lines up with 3A, not with 25.
 
 Formulas can use + - * / ^, brackets, cell references like D2, ranges like
 D2:D9, and the functions SUM, AVERAGE, MIN, MAX, COUNT, ROUND and ABS.

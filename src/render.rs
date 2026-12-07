@@ -166,6 +166,22 @@ mod tests {
     }
 
     #[test]
+    fn quoted_plot_numbers_line_up_with_other_labels() {
+        let values = Sheet::from_csv("Plot,Rent\n\"1\",25\n2A,12.5\n\"10\",30\n").evaluate();
+        let expected = [
+            "  │ A    │ B",
+            "──┼──────┼──────",
+            "1 │ Plot │ Rent",
+            "2 │ 1    │ 25",
+            "3 │ 2A   │ 12.5",
+            "4 │ 10   │ 30",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(grid(&values), expected);
+    }
+
+    #[test]
     fn short_rows_and_errors() {
         let values = Sheet::from_csv("a,b,c\n=1/0\n").evaluate();
         let expected = [

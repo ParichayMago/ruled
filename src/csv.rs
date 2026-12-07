@@ -5,14 +5,28 @@
 //! commas that are inside brackets, so `=SUM(A1,A2)` needs no quotes. Strict
 //! CSV writers quote such fields anyway, so their files read the same.
 
-/// Splits CSV text into rows of raw field text. Every line of the file is a
-/// row, including blank ones, so row numbers match line numbers.
-pub fn parse(text: &str) -> Vec<Vec<String>> {
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Field {
+    pub text: String,
+    /// Whether the field was written in double quotes.
+    pub quoted: bool,
+}
+
+/// Splits CSV text into rows of fields. Every line of the file is a row,
+/// including blank ones, so row numbers match line numbers.
+pub fn parse(text: &str) -> Vec<Vec<Field>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
+    let mut quoted = false;
     let mut in_quotes = false;
+    fn end_field(field: &mut String, quoted: &mut bool, row: &mut Vec<Field>) {
+        row.push(Field {
+            text: std::mem::take(field),
+            quoted: std::mem::take(quoted),
+        });
+    }
     // How many brackets are open in an unquoted formula field.
     let mut depth = 0usize;
     let mut chars = text.chars().peekable();
@@ -36,6 +50,7 @@ pub fn parse(text: &str) -> Vec<Vec<String>> {
             '"' if field.trim().is_empty() => {
                 field.clear();
                 in_quotes = true;
+                quoted = true;
             }
             '(' if in_formula => {
                 depth += 1;
@@ -46,18 +61,18 @@ pub fn parse(text: &str) -> Vec<Vec<String>> {
                 field.push(c);
             }
             ',' if depth > 0 => field.push(c),
-            ',' => row.push(std::mem::take(&mut field)),
+            ',' => end_field(&mut field, &mut quoted, &mut row),
             '\r' if chars.peek() == Some(&'\n') => {}
             '\n' => {
                 depth = 0;
-                row.push(std::mem::take(&mut field));
+                end_field(&mut field, &mut quoted, &mut row);
                 rows.push(std::mem::take(&mut row));
             }
             _ => field.push(c),
         }
     }
-    if !field.is_empty() || !row.is_empty() || in_quotes {
-        row.push(field);
+    if !field.is_empty() || !row.is_empty() || quoted {
+        end_field(&mut field, &mut quoted, &mut row);
         rows.push(row);
     }
     rows
@@ -65,7 +80,36 @@ pub fn parse(text: &str) -> Vec<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::Field;
+
+    /// Just the text of each field.
+    fn parse(text: &str) -> Vec<Vec<String>> {
+        super::parse(text)
+            .into_iter()
+            .map(|row| row.into_iter().map(|f| f.text).collect())
+            .collect()
+    }
+
+    #[test]
+    fn remembers_which_fields_were_quoted() {
+        let field = |text: &str, quoted| Field {
+            text: text.into(),
+            quoted,
+        };
+        assert_eq!(
+            super::parse("1,\"1\", \"2A\" ,\"\",\n\"x\""),
+            vec![
+                vec![
+                    field("1", false),
+                    field("1", true),
+                    field("2A ", true),
+                    field("", true),
+                    field("", false)
+                ],
+                vec![field("x", true)],
+            ]
+        );
+    }
 
     #[test]
     fn plain_fields() {

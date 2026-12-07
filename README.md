@@ -31,6 +31,10 @@ columns are lettered A, B, C…, so the cell in column D of line 2 is `D2`.
 - **Numbers**: `240`, `38.50`, `-12`, `1e3`.
 - **Words**: anything else, such as `Seed potatoes` or `2026-01-10`. Put double
   quotes around words that contain a comma: `"Compost, 2 tonnes"`.
+- **Labels that look like numbers**: put them in double quotes. In a plot
+  column with `"1"`, `2A`, `2B`, `"3"`, every plot is a label and lines up on
+  the left. Quoted labels aren't counted by `SUM` and can't be used in
+  arithmetic.
 - **Formulas** start with `=`: `=D2+E2`, `=F2+D3-E3`, `=SUM(D2:D7)`.
   Commas inside a formula's brackets don't need quotes: `=ROUND(E9/6, 2)`.
 
